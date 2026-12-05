@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  go-server:
+    name: Go Server Tests & Benchmark
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Run Go unit tests with -race
+        run: go -C server test -race -count=1 ./...
+
+      - name: Run zero-alloc media relay benchmark
+        run: go -C server test -bench=BenchmarkVoiceRelay -benchmem ./internal/media
+
+      - name: Build server binary
+        run: CGO_ENABLED=0 go -C server build -trimpath -ldflags="-s -w" -o ../build/kvp-server ./cmd/server
+
+  cpp-core:
+    name: C++20 Core Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            triplet: x64-linux
+          - os: windows-latest
+            triplet: x64-windows
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux audio/build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config autoconf automake libtool
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: ${{ github.workspace }}/vcpkg
+          vcpkgGitCommitId: ba33ef1a2fb3c6519e819cd767bb8fd1677f1323
+
+      - name: Configure CMake (kvp_core + kvp_core_tests)
+        run: >
+          cmake -S client -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
+          -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }}
+          -DKVP_BUILD_UI=OFF
+          -DKVP_BUILD_TESTS=ON
+
+      - name: Build kvp_core and kvp_core_tests
+        run: cmake --build build --target kvp_core kvp_core_tests --parallel
+
+      - name: Run C++ core unit tests
+        run: ctest --test-dir build --output-on-failure

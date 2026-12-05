@@ -1,0 +1,123 @@
+{
+  "protocol": "Kestrel Voice Protocol",
+  "protocol_short": "KVP",
+  "version": 1,
+  "client_name": "Kestrel Voice",
+  "default_port": 42069,
+  "max_udp_datagram_bytes": 1200,
+  "dscp_tos_byte": "0xB8",
+  "invite_url": {
+    "scheme": "kvp",
+    "default_port": 42069
+  },
+  "audio": {
+    "sample_rate_hz": 48000,
+    "channels": 1,
+    "sample_format": "float32",
+    "frame_duration_ms": 20,
+    "frame_samples": 960,
+    "rnnoise_subframe_samples": 480
+  },
+  "packet_types": {
+    "CLIENT_HELLO": "0x01",
+    "COOKIE_CHALLENGE": "0x03",
+    "SERVER_HELLO": "0x04",
+    "CONTROL": "0x10",
+    "ROAM_PING": "0x11",
+    "ROAM_PONG": "0x12",
+    "VOICE": "0x20",
+    "KEEP_ALIVE": "0x30"
+  },
+  "control_arq": {
+    "window_size": 32,
+    "cmd_types": {
+      "CMD_NOP": "0x00",
+      "CMD_ROOM_LIST": "0x01",
+      "CMD_USER_LIST": "0x02",
+      "CMD_ROOM_JOIN": "0x03",
+      "CMD_ROOM_CREATE": "0x04",
+      "CMD_ROOM_REKEY": "0x05",
+      "CMD_USER_STATE": "0x06",
+      "CMD_TELEMETRY": "0x07",
+      "CMD_MOD_ACTION": "0x08",
+      "CMD_INVITE_CREATE": "0x09",
+      "CMD_ERROR": "0x0A",
+      "CMD_DISCONNECT": "0x0B",
+      "CMD_ROOM_DELETE": "0x0C"
+    },
+    "user_state_flags": {
+      "IS_SERVER_MUTED": "0x01",
+      "IS_SELF_MUTED": "0x02",
+      "IS_DEAFENED": "0x04",
+      "RADIO_PRESET_MASK": "0x18",
+      "IS_PRIORITY_SPEAKER": "0x20"
+    },
+    "user_update_mask": {
+      "SELF_MUTED": "0x01",
+      "DEAFENED": "0x02",
+      "RADIO_PRESET": "0x04",
+      "NICKNAME": "0x08"
+    },
+    "mod_actions": {
+      "KICK": 1,
+      "BAN": 2,
+      "SERVER_MUTE": 3,
+      "SERVER_UNMUTE": 4,
+      "MOVE_ROOM": 5,
+      "PRIORITY_SPEAKER_ON": 6,
+      "PRIORITY_SPEAKER_OFF": 7
+    }
+  },
+  "error_codes": {
+    "NONE": 0,
+    "INVALID_INVITE_LINK": 1,
+    "INVALID_RECOVERY_KEY": 2,
+    "IDENTITY_NOT_INITIALIZED": 3,
+    "AUTH_FAILED": 4,
+    "INVITE_EXPIRED_OR_USED": 5,
+    "USER_BANNED": 6,
+    "SESSION_REPLACED": 7,
+    "ROOM_FULL": 8,
+    "PERMISSION_DENIED": 9,
+    "NETWORK_TIMEOUT": 10,
+    "AUDIO_DEVICE_ERROR": 11,
+    "INTERNAL_ERROR": 12,
+    "NICKNAME_TAKEN": 13,
+    "NICKNAME_LIMIT_REACHED": 14
+  },
+  "nicknames": {
+    "min_bytes": 1,
+    "max_bytes": 32,
+    "max_claimed_per_pubkey": 5
+  },
+  "voice_flags": {
+    "radio_preset_mask": "0x03",
+    "dtx_bit": "0x04",
+    "piggyback_bit": "0x08",
+    "whisper_bit": "0x10"
+  },
+  "crypto_domain_labels": {
+    "header_mask": "KVP-HDR-MASK-v1",
+    "handshake_init": "KVP-INIT-v1",
+    "auth_transcript": "KVP-AUTH-v1",
+    "cookie_mac": "KVP-COOKIE-v1",
+    "session_master": "KVP-SESSION-v1",
+    "session_keys": "KVP-KEYS-v1",
+    "recovery_checksum": "KVP-RECOVERY-v1"
+  },
+  "header_masking": {
+    "enabled_by_default": false,
+    "masked_bytes": 2,
+    "input_slice_start": 2,
+    "input_slice_end": 34,
+    "domain_label": "KVP-HDR-MASK-v1"
+  },
+  "timeouts": {
+    "handshake_timestamp_skew_ms": 60000,
+    "cookie_ttl_sec": 30,
+    "keepalive_interval_sec": 5,
+    "ghost_session_timeout_sec": 30,
+    "previous_room_key_grace_ms": 3000,
+    "voice_rate_limit_pps": 65
+  }
+}

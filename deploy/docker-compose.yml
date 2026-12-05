@@ -1,0 +1,29 @@
+services:
+  kvp-server:
+    image: kvp-server:latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: kvp-server
+    restart: unless-stopped
+    ports:
+      - "${KVP_UDP_PORT:-42069}:42069/udp"
+    environment:
+      KVP_PUBLIC_HOST: "${KVP_PUBLIC_HOST:-127.0.0.1}"
+    volumes:
+      - kvp-data:/data
+    command:
+      - "-listen"
+      - ":42069"
+      - "-db"
+      - "/data/kvp_server.db"
+      - "-key"
+      - "/data/kvp_server.key.json"
+      - "-auth-mode"
+      - "${KVP_AUTH_MODE:-invite_only}"
+      - "-public-port"
+      - "${KVP_UDP_PORT:-42069}"
+      - "-enable-header-masking=${KVP_ENABLE_HEADER_MASKING:-false}"
+
+volumes:
+  kvp-data:

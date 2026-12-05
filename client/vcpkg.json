@@ -1,0 +1,26 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "vcp-client",
+  "version-string": "0.1.0",
+  "description": "VCP (Voice Core Protocol) low-latency voice chat client",
+  "builtin-baseline": "ba33ef1a2fb3c6519e819cd767bb8fd1677f1323",
+  "dependencies": [
+    "libsodium",
+    "opus",
+    "rnnoise",
+    "catch2"
+  ],
+  "features": {
+    "ui": {
+      "description": "Optional Qt6 Widgets dependency when Qt6 is not provided by the system",
+      "dependencies": [
+        "qtbase"
+      ]
+    }
+  },
+  "vcpkg-configuration": {
+    "overlay-ports": [
+      "./vcpkg-overlays"
+    ]
+  }
+}

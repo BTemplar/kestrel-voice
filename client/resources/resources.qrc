@@ -1,0 +1,20 @@
+<RCC>
+    <qresource prefix="/kvp">
+        <file>dark.qss</file>
+        <file>arrow_up.png</file>
+        <file>arrow_down.png</file>
+        <file>arrow_up_disabled.png</file>
+        <file>arrow_down_disabled.png</file>
+        <file>check.png</file>
+        <file>kvp.ico</file>
+        <file>kvp_app.png</file>
+        <file>kvp_logo_64.png</file>
+        <file>kvp_logo_48.png</file>
+        <file>kvp_logo_32.png</file>
+        <file>kvp_logo_16.png</file>
+        <file>tray_disconnected.png</file>
+        <file>tray_connected.png</file>
+        <file>tray_muted.png</file>
+        <file>tray_deafened.png</file>
+    </qresource>
+</RCC>

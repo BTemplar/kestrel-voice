@@ -1,0 +1,44 @@
+# Build artifacts
+build/
+build-*/
+cmake-build-*/
+out/
+client/build/
+client/vcpkg_installed/
+vcpkg_installed/
+server/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+*.pdb
+*.obj
+*.o
+*.ilk
+*.exp
+
+# SQLite & local runtime data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.key
+*.key.json
+kvp-data/
+vcp-data/
+tmp-kvp-data/
+first_admin_invite.txt
+
+# Release packaging outputs
+deploy/out/
+
+# IDE & OS
+.vscode/
+.idea/
+.vs/
+.DS_Store
+Thumbs.db
+*.swp
+*.log
