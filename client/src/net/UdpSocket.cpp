@@ -57,7 +57,18 @@ std::string formatSysError(const char* op, int err) {
     msg += ")";
     return msg;
 #else
-    std::string msg = std::string(op) + " (errno=" + std::to_string(err) + ": " + std::strerror(err) + ")";
+    std::string msg = std::string(op) + " (errno=" + std::to_string(err);
+    if (err == ECONNREFUSED) {
+        msg += ": ECONNREFUSED / ";
+    } else if (err == EHOSTUNREACH) {
+        msg += ": EHOSTUNREACH / ";
+    } else if (err == ENETUNREACH) {
+        msg += ": ENETUNREACH / ";
+    } else {
+        msg += ": ";
+    }
+    msg += std::strerror(err);
+    msg += ")";
     return msg;
 #endif
 }

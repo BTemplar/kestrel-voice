@@ -541,7 +541,11 @@ TEST_CASE("MiniAudioDevice COM MTA thread, independent capture/playback lifecycl
         ss << ifs.rdbuf();
         const std::string logContent = ss.str();
         CHECK(logContent.find("Kestrel Voice Audio Diagnostics Session Start") != std::string::npos);
+#if defined(_WIN32)
         CHECK(logContent.find("CoInitializeEx(COINIT_MULTITHREADED)") != std::string::npos);
+#else
+        CHECK(logContent.find("Audio control thread started (POSIX)") != std::string::npos);
+#endif
         CHECK(logContent.find("ma_device_init(capture, test-simulated)") != std::string::npos);
         CHECK(logContent.find("Kestrel Voice Audio Diagnostics Session End") != std::string::npos);
     }
