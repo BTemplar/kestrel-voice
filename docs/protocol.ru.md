@@ -21,7 +21,8 @@
 
 ### 1.1. Идентификаторы протокола и доменные метки
 
-* **Название и версия:** **Kestrel Voice Protocol (KVP)**, `ProtoVersion = 0x01`.
+* **Название и версия протокола:** **Kestrel Voice Protocol (KVP) v1.1.0** (`ProtoVersion = 0x01` на проводе; `protocol_version = "1.1.0"` в [kvp_constants.json](../proto/kvp_constants.json) и `protocol_semver = "1.1.0"` в [vectors.json](../tests/vectors.json)).
+* **Политика версий клиента:** Десктопный клиент / UI следует `MAJOR.MINOR.PATCH` (`v1.3.1`, третья цифра зарезервирована под багфиксы).
 * **Схема ссылок:** `kvp://` (регистронезависимо, подробнее в [разделе 8](#8-форматы-ссылки-kvp-и-recovery-key)).
 * **Криптографические доменные строки:** `KVP-HDR-MASK-v1`, `KVP-INIT-v1`, `KVP-AUTH-v1`, `KVP-COOKIE-v1`, `KVP-SESSION-v1`, `KVP-KEYS-v1`, `KVP-RECOVERY-v1` (см. [kvp_constants.json](../proto/kvp_constants.json) и эталонные тест-векторы [vectors.json](../tests/vectors.json)).
 
@@ -223,6 +224,7 @@ $$\text{Tag}_{24} = \text{BLAKE2b-256}(\text{key}=\text{cookie\_secret},\ \text{
 | `0x0A` | `CMD_ERROR` | S → C | `ErrorCode(u16) \| DetailsLen(u16) \| DetailsUTF8` |
 | `0x0B` | `CMD_DISCONNECT` | C ↔ S | `ErrorCode(u16) \| ReasonLen(u8) \| ReasonUTF8` |
 | `0x0C` | `CMD_ROOM_DELETE` | C ↔ S | C→S: `RoomID(u32)`<br>S→C: `RoomID(u32)` |
+| `0x0D` | `CMD_CHAT_MESSAGE` | C ↔ S | C→S: `TextLen(u16) \| TextUTF8`<br>S→C: `Flags(u8) \| RoomID(u32) \| SenderUserID(u32) \| TimestampMs(u64) \| NickLen(u8) \| NickUTF8 \| TextLen(u16) \| TextUTF8` `[+ SystemEventBlock при Flags & 0x02]` |
 
 **Правила `CMD_ROOM_CREATE` (`0x04`):**
 - Поле `IsPermanent` (`uint8`):
@@ -237,6 +239,41 @@ $$\text{Tag}_{24} = \text{BLAKE2b-256}(\text{key}=\text{cookie\_secret},\ \text{
 - Требует право `ManageRooms` (иначе `PermissionDenied`). Удаление корневой комнаты (`RoomID == 1`, `Lobby`) запрещено (`PermissionDenied`); если комната не найдена — `InternalError`.
 - Дочерние комнаты (`parent_id == RoomID`) перепривязываются к корню (`parent_id = 0`).
 - Всех участников удаляемой комнаты сервер переводит в `Lobby` (`RoomID = 1`): отправляет переведённым участникам `CMD_ROOM_REKEY` с ключом и `KeyEpoch` комнаты `Lobby`, рассылает `CMD_ROOM_JOIN`, обновлённый `CMD_ROOM_LIST` и подтверждение `CMD_ROOM_DELETE` (`RoomID`).
+
+**Правила `CMD_CHAT_MESSAGE` (`0x0D`) — текстовый чат в комнате и структурированные системные события:**
+- **Отправка сообщения клиентом (C → S):**
+  - Payload: `TextLen(u16 BE) | TextUTF8(TextLen байт)`. Минимальная длина — `3` байта; `2 + TextLen == len(CmdPayload)`.
+  - Сообщение всегда адресуется в текущую комнату отправителя (`RoomID` определяется сервером по активной сессии).
+- **Валидация текста и ограничение длины UTF-8:**
+  - Текст должен быть валидным UTF-8 без нулевых байтов `0x00` и непечатных управляющих символов `< 0x20` (кроме `\n` и `\t`), а после trim оставаться непустым (`>= 1` байта).
+  - Максимальная длина пользовательского сообщения: **`1024` байта** UTF-8. С учётом заголовков `Control` (14 Б), `ControlInner` (15 Б), `CMD_CHAT_MESSAGE` S→C (20 Б + до 32 Б ника) и тега Poly1305 (16 Б) максимальный размер UDP-пакета составляет `1121` байт (`<= 1200` Б MTU).
+  - Невалидные, пустые или слишком длинные сообщения отклоняются с `CMD_ERROR` (`InternalError`).
+- **Серверный rate-limit от флуда:**
+  - Для каждой активной сессии действует token-bucket ограничитель: **всплеск `5` сообщений**, пополнение **`1` сообщение каждые `1000 мс`**. Превышение отбрасывается с ответом `CMD_ERROR` (`InternalError`, `"chat rate limit exceeded"`).
+- **Трансляция сообщений (S → C):**
+  - Базовый заголовок: `Flags(u8) | RoomID(u32 BE) | SenderUserID(u32 BE) | TimestampMs(u64 BE) | NickLen(u8) | NickUTF8 | TextLen(u16 BE) | TextUTF8`.
+  - Биты `Flags`:
+    - `bit 0` (`0x01`): `IsSystem` (`0` — сообщение пользователя, `1` — системное событие)
+    - `bit 1` (`0x02`): `HasSystemData` (`1` — далее следует `SystemEventBlock`; допустимо только при `IsSystem = 1`, т.е. `Flags = 0x03`)
+    - `bits 2..7`: зарезервированы (`0`)
+  - При `IsSystem = 0` сервер рассылает сообщение всем активным сессиям в комнате `sender.RoomID` (включая самого отправителя для подтверждения и авторитетного `TimestampMs`), при `20 + NickLen + TextLen == len(CmdPayload)`, `NickLen <= 32`, `1 <= TextLen <= 1024`.
+- **Структурированный блок `SystemEventBlock` (при `Flags & 0x02 != 0`):**
+  - Следует сразу после `TextUTF8` в Big-Endian:
+    `EventType(u8) | EventFlag(u8: 0 или 1) | ActorNickLen(u8) | ActorNickUTF8 | TargetNickLen(u8) | TargetNickUTF8 | RoomNameLen(u8) | RoomNameUTF8 | FromRoomNameLen(u8) | FromRoomNameUTF8 | ToRoomNameLen(u8) | ToRoomNameUTF8`
+  - Ограничения: `SenderUserID = 0`, `NickLen = 0`, `TextLen <= 512` (резервная строка на английском), `ActorNickLen <= 32`, `TargetNickLen <= 32`, `RoomNameLen <= 64`, `FromRoomNameLen <= 64`, `ToRoomNameLen <= 64`, `EventFlag` ∈ `{0, 1}`, итого `len(CmdPayload) <= 1155` байт (строго `<= 1200` Б UDP MTU).
+
+  | `EventType` | Имя | Заполняемые поля `SystemEventData` | Когда рассылается |
+  | :--- | :--- | :--- | :--- |
+  | `0` | `None` | *(пусто)* | Нетипизированное событие или сообщение пользователя (использует `TextUTF8`) |
+  | `1` | `UserJoined` | `targetNick`, `roomName` | Вход участника в `AssignedRoomID` после хендшейка |
+  | `2` | `UserLeft` | `targetNick`, `roomName`, `flag` (`false`=выход, `true`=Ghost-таймаут) | Отключение или Ghost-таймаут (при `SessionReplaced` не отправляется) |
+  | `3` | `UserMovedRoom` | `targetNick`, `fromRoomName`, `toRoomName`, `actorNick` (опц.), `flag` (`false`=в старую комнату, `true`=в новую) | Добровольный переход, `MoveRoom` или перевод в `Lobby` при удалении комнаты |
+  | `4` | `UserNickChanged` | `actorNick` (старый), `targetNick` (новый) | Смена ника в активной сессии через `CMD_USER_STATE` |
+  | `5` | `RoomCreated` | `roomName`, `actorNick`, `flag` (`true`=постоянная, `false`=временная) | Создание комнаты `CMD_ROOM_CREATE` (всем активным сессиям) |
+  | `6` | `RoomDeleted` | `roomName`, `actorNick` (опц.), `flag` (`true`=админом, `false`=автоудаление пустой) | Удаление комнаты `CMD_ROOM_DELETE` или автоочистка пустой временной |
+  | `7` | `PrioritySpeakerChanged` | `targetNick`, `actorNick`, `flag` (`true`=вкл, `false`=выкл) | Команда `CMD_MOD_ACTION` (`PrioritySpeakerOn` / `Off`) |
+  | `8` | `UserKicked` | `actorNick`, `targetNick`, `roomName` | Кик через `CMD_MOD_ACTION` (в прошлую комнату) |
+  | `9` | `UserBanned` | `actorNick`, `targetNick`, `roomName` | Бан через `CMD_MOD_ACTION` (в прошлую комнату) |
 
 **Структура `RoomRecord`:**
 `RoomID(u32) | ParentID(u32) | MaxUsers(u32) | BitrateLimitBps(u32) | MinRolePriority(i32) | IsPermanent(u8) | NameLen(u8) | NameUTF8`
@@ -260,7 +297,7 @@ $$\text{Tag}_{24} = \text{BLAKE2b-256}(\text{key}=\text{cookie\_secret},\ \text{
 
 **Правила Priority Speaker:**
 - Назначение и снятие статуса `isPrioritySpeaker` выполняется командой `CMD_MOD_ACTION` (`0x08`) с `Action = 6` (`PrioritySpeakerOn`) или `Action = 7` (`PrioritySpeakerOff`), `TargetUserID`, `TargetRoomID = 0`.
-- Требуемое право: **`MuteOthers`** (`0x04`). Разрешено применять как к самому себе (`actorID == targetID`), так и к другим участникам при `actorPriority >= targetPriority`.
+- Требуемое право: **`MuteOthers`** (`0x04`). Разрешено применять как к самому себе (`actorID == targetID`), так и к другим участникам при `actorPriority >= targetPriority`. При успехе рассылается `CMD_USER_STATE` (`Updated`) и системное событие `PrioritySpeakerChanged`.
 - Статус действует только в текущей комнате и автоматически сбрасывается в `false` при добровольном переходе (`CMD_ROOM_JOIN`), принудительном перемещении (`MoveRoom` / удаление комнаты) или завершении сессии.
 
 **Правила уникальности и закрепления никнеймов:**
@@ -268,7 +305,7 @@ $$\text{Tag}_{24} = \text{BLAKE2b-256}(\text{key}=\text{cookie\_secret},\ \text{
 - Нормализованная форма вычисляется через Unicode `trim` + `lowercase`.
 - Каждый нормализованный никнейм закрепляется строго за одной идентичностью пользователя (публичным ключом Ed25519). Одному ключу разрешено закрепить **не более 5 различных нормализованных никнеймов** (повторное использование уже закреплённого за тем же ключом ника, включая смену регистра, допустимо и не занимает новый слот).
 - Если ник занят другим ключом — отказ с `NicknameTaken (13)`; при превышении лимита 5 ников — `NicknameLimitReached (14)`.
-- Проверка выполняется как при входе в `ClientHello` (в режиме `invite_only` — атомарно в одной транзакции с потреблением инвайта, чтобы инвайт не сгорал при отказе), так и при смене ника в активной сессии (`CMD_USER_STATE`, `UpdateMask bit 3`).
+- Проверка выполняется как при входе в `ClientHello` (в режиме `invite_only` — атомарно в одной транзакции с потреблением инвайта, чтобы инвайт не сгорал при отказе), так и при смене ника в активной сессии (`CMD_USER_STATE`, `UpdateMask bit 3`, что также рассылает событие `UserNickChanged`).
 
 **Битовая маска прав (`Permissions`, `uint64` BE):**
 `0x01 = Speak`, `0x02 = CreateTempRoom`, `0x04 = MuteOthers`, `0x08 = MoveUsers`, `0x10 = KickBan`, `0x20 = IssueInvite`, `0x40 = ManageRooms`.

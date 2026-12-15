@@ -1,17 +1,38 @@
 #include "ui/VoiceOverlayWindow.h"
+#include "ui/ChatMessageFormatter.h"
 #include "ui/UiLocalization.h"
 
+#include <QDateTime>
+#include <QFrame>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPainter>
 #include <QScreen>
 #include <QShowEvent>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
 
 namespace kvp::ui {
+
+namespace {
+
+QString compactOverlayText(const QString& raw, int maxLen = 140) {
+    QString s = raw;
+    s.replace(QStringLiteral("\r\n"), QStringLiteral(" "));
+    s.replace(QLatin1Char('\n'), QStringLiteral(" "));
+    s.replace(QLatin1Char('\r'), QStringLiteral(" "));
+    s.replace(QLatin1Char('\t'), QStringLiteral(" "));
+    s = s.simplified();
+    if (s.size() > maxLen) {
+        s = s.left(maxLen - 1) + QStringLiteral("…");
+    }
+    return s;
+}
+
+} // namespace
 
 VoiceOverlayWindow::VoiceOverlayWindow(QWidget* parent)
     : QWidget(parent) {
@@ -38,14 +59,61 @@ VoiceOverlayWindow::VoiceOverlayWindow(QWidget* parent)
     speakersLayout_->setContentsMargins(0, 2, 0, 0);
     speakersLayout_->setSpacing(3);
     layout_->addWidget(speakersContainer_);
+
+    chatContainer_ = new QWidget(this);
+    chatLayout_ = new QVBoxLayout(chatContainer_);
+    chatLayout_->setContentsMargins(0, 4, 0, 0);
+    chatLayout_->setSpacing(4);
+
+    chatDivider_ = new QFrame(chatContainer_);
+    chatDivider_->setFixedHeight(1);
+    chatDivider_->setStyleSheet(QStringLiteral("background-color: rgba(45, 51, 67, 200); border: none;"));
+    chatLayout_->addWidget(chatDivider_);
+
+    chatMessagesLayout_ = new QVBoxLayout();
+    chatMessagesLayout_->setContentsMargins(0, 0, 0, 0);
+    chatMessagesLayout_->setSpacing(2);
+    chatLayout_->addLayout(chatMessagesLayout_);
+
+    chatContainer_->setVisible(false);
+    layout_->addWidget(chatContainer_);
+
+    chatCleanupTimer_ = new QTimer(this);
+    chatCleanupTimer_->setSingleShot(true);
+    connect(chatCleanupTimer_, &QTimer::timeout, this, &VoiceOverlayWindow::pruneExpiredChatMessages);
 }
 
-void VoiceOverlayWindow::configure(OverlayCorner corner, int opacityPercent) {
+void VoiceOverlayWindow::configure(OverlayCorner corner,
+                                   int opacityPercent,
+                                   bool showChatMessages,
+                                   int chatDurationSec) {
     corner_ = corner;
     opacityPercent_ = std::clamp(opacityPercent, 30, 100);
+    showChatMessages_ = showChatMessages;
+    chatDurationSec_ = std::clamp(chatDurationSec, 1, 30);
     setWindowOpacity(static_cast<double>(opacityPercent_) / 100.0);
+
+    if (!showChatMessages_) {
+        chatMessages_.clear();
+        if (chatCleanupTimer_) {
+            chatCleanupTimer_->stop();
+        }
+        dirty_ = true;
+    } else if (!chatMessages_.empty()) {
+        const qint64 maxExpiry = QDateTime::currentMSecsSinceEpoch() +
+                                 static_cast<qint64>(chatDurationSec_) * 1000;
+        for (auto& entry : chatMessages_) {
+            entry.expiresAtMs = std::min(entry.expiresAtMs, maxExpiry);
+        }
+        scheduleChatCleanupTimer();
+    }
+
     if (isVisible()) {
-        reposition();
+        if (dirty_) {
+            rebuildContent();
+        } else {
+            reposition();
+        }
     } else {
         dirty_ = true;
     }
@@ -97,6 +165,47 @@ void VoiceOverlayWindow::updateSpeaking(uint32_t userId, bool isSpeaking, kvp::R
     }
 }
 
+void VoiceOverlayWindow::addChatMessage(const kvp::ChatMessage& msg, uint32_t selfUserId) {
+    if (!showChatMessages_) {
+        return;
+    }
+
+    OverlayChatEntry entry;
+    entry.senderId = msg.senderId;
+    entry.senderNick = QString::fromUtf8(msg.senderNick.data(), static_cast<qsizetype>(msg.senderNick.size()));
+    entry.fallbackText = QString::fromUtf8(msg.text.data(), static_cast<qsizetype>(msg.text.size()));
+    entry.systemEvent = msg.systemEvent;
+    entry.isSystem = msg.isSystem;
+    entry.isSelf = (!msg.isSystem && selfUserId != 0 && msg.senderId == selfUserId);
+    entry.expiresAtMs = QDateTime::currentMSecsSinceEpoch() +
+                        static_cast<qint64>(chatDurationSec_) * 1000;
+
+    chatMessages_.push_back(std::move(entry));
+    while (chatMessages_.size() > kMaxOverlayChatMessages) {
+        chatMessages_.pop_front();
+    }
+
+    scheduleChatCleanupTimer();
+    dirty_ = true;
+    if (isVisible()) {
+        rebuildContent();
+    }
+}
+
+void VoiceOverlayWindow::clearChatMessages() {
+    if (chatMessages_.empty()) {
+        return;
+    }
+    chatMessages_.clear();
+    if (chatCleanupTimer_) {
+        chatCleanupTimer_->stop();
+    }
+    dirty_ = true;
+    if (isVisible()) {
+        rebuildContent();
+    }
+}
+
 void VoiceOverlayWindow::retranslateUi() {
     dirty_ = true;
     if (isVisible()) {
@@ -106,6 +215,7 @@ void VoiceOverlayWindow::retranslateUi() {
 
 void VoiceOverlayWindow::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
+    pruneExpiredChatMessages();
     if (dirty_) {
         rebuildContent();
     } else {
@@ -124,6 +234,56 @@ void VoiceOverlayWindow::paintEvent(QPaintEvent* /*event*/) {
         : QColor(45, 51, 67, 220);
     p.setPen(QPen(borderColor, 1.2));
     p.drawRoundedRect(rect().adjusted(1, 1, -1, -1), 8, 8);
+}
+
+void VoiceOverlayWindow::pruneExpiredChatMessages() {
+    if (chatMessages_.empty()) {
+        if (chatCleanupTimer_) {
+            chatCleanupTimer_->stop();
+        }
+        return;
+    }
+
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    bool removed = false;
+    while (!chatMessages_.empty() && chatMessages_.front().expiresAtMs <= nowMs) {
+        chatMessages_.pop_front();
+        removed = true;
+    }
+    for (auto it = chatMessages_.begin(); it != chatMessages_.end();) {
+        if (it->expiresAtMs <= nowMs) {
+            it = chatMessages_.erase(it);
+            removed = true;
+        } else {
+            ++it;
+        }
+    }
+
+    scheduleChatCleanupTimer();
+    if (removed) {
+        dirty_ = true;
+        if (isVisible()) {
+            rebuildContent();
+        }
+    }
+}
+
+void VoiceOverlayWindow::scheduleChatCleanupTimer() {
+    if (!chatCleanupTimer_) {
+        return;
+    }
+    if (chatMessages_.empty()) {
+        chatCleanupTimer_->stop();
+        return;
+    }
+
+    qint64 earliest = chatMessages_.front().expiresAtMs;
+    for (const auto& entry : chatMessages_) {
+        earliest = std::min(earliest, entry.expiresAtMs);
+    }
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const int delayMs = static_cast<int>(std::clamp<qint64>(earliest - nowMs + 10, 10, 60000));
+    chatCleanupTimer_->start(delayMs);
 }
 
 void VoiceOverlayWindow::rebuildContent() {
@@ -207,6 +367,49 @@ void VoiceOverlayWindow::rebuildContent() {
         speakersLayout_->addWidget(idle);
     }
 
+    while (QLayoutItem* item = chatMessagesLayout_->takeAt(0)) {
+        if (item->widget()) {
+            item->widget()->deleteLater();
+        }
+        delete item;
+    }
+
+    const bool showChatBlock = showChatMessages_ && !chatMessages_.empty();
+    chatContainer_->setVisible(showChatBlock);
+    if (showChatBlock) {
+        for (const auto& entry : chatMessages_) {
+            auto* msgLbl = new QLabel(chatContainer_);
+            msgLbl->setWordWrap(true);
+            msgLbl->setTextFormat(Qt::RichText);
+            msgLbl->setStyleSheet(QStringLiteral("font-size: 11px;"));
+
+            if (entry.isSystem) {
+                const QString sysText = compactOverlayText(
+                    formatSystemEventText(entry.systemEvent, entry.fallbackText));
+                msgLbl->setText(
+                    QStringLiteral("<span style=\"color:#60A5FA;\">•</span> "
+                                   "<span style=\"color:#94A3B8; font-style:italic;\">%1</span>")
+                        .arg(sysText.toHtmlEscaped()));
+            } else {
+                const QString nick = entry.senderNick.isEmpty()
+                    ? QStringLiteral("User #%1").arg(entry.senderId)
+                    : entry.senderNick;
+                const QString nickColor = entry.isSelf
+                    ? QStringLiteral("#60A5FA")
+                    : QStringLiteral("#93C5FD");
+                const QString body = compactOverlayText(entry.fallbackText);
+                msgLbl->setText(
+                    QStringLiteral("<span style=\"color:%1; font-weight:600;\">%2:</span> "
+                                   "<span style=\"color:#E6EAF2;\">%3</span>")
+                        .arg(nickColor, nick.toHtmlEscaped(), body.toHtmlEscaped()));
+            }
+            chatMessagesLayout_->addWidget(msgLbl);
+        }
+    }
+
+    if (layout_) {
+        layout_->activate();
+    }
     adjustSize();
     reposition();
     update();

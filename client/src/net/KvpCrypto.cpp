@@ -13,6 +13,13 @@ namespace {
 
 constexpr size_t kAeadTagLen = crypto_aead_chacha20poly1305_ietf_ABYTES; // 16
 
+bool isUnicodeWhitespace(uint32_t cp) {
+    return cp == '\t' || cp == '\n' || cp == '\v' || cp == '\f' || cp == '\r' || cp == ' ' ||
+           cp == 0x0085u || cp == 0x00A0u || cp == 0x1680u ||
+           (cp >= 0x2000u && cp <= 0x200Au) ||
+           cp == 0x2028u || cp == 0x2029u || cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u;
+}
+
 std::array<uint8_t, 12> makeDirSeqNonce(uint8_t pktType, Direction dir, uint64_t wireSeq) {
     std::array<uint8_t, 12> n{};
     n[0] = pktType;
@@ -110,6 +117,24 @@ bool readUserRecordWithoutId(std::span<const uint8_t> buf, size_t& pos, UserInfo
     if (pos + roleLen > buf.size()) return false;
     out.roleName.assign(reinterpret_cast<const char*>(buf.data() + pos), roleLen);
     pos += roleLen;
+    return true;
+}
+
+void appendLen8Str(std::vector<uint8_t>& out, std::string_view s) {
+    out.push_back(static_cast<uint8_t>(s.size()));
+    out.insert(out.end(), s.begin(), s.end());
+}
+
+bool readLen8Str(std::span<const uint8_t> buf, size_t& pos, size_t maxLen, std::string& out) {
+    if (pos + 1 > buf.size()) {
+        return false;
+    }
+    const size_t n = buf[pos++];
+    if (n > maxLen || pos + n > buf.size()) {
+        return false;
+    }
+    out.assign(reinterpret_cast<const char*>(buf.data() + pos), n);
+    pos += n;
     return true;
 }
 
@@ -671,6 +696,119 @@ std::optional<VoicePacketData> parseVoicePacket(std::span<const uint8_t> packet,
 // Control command payload codecs
 // -----------------------------------------------------------------------------
 
+ChatValidationResult validateChatMessageText(std::string_view text, std::string* errorReason) {
+    if (text.empty()) {
+        if (errorReason) {
+            *errorReason = "Chat message must not be empty";
+        }
+        return ChatValidationResult::EmptyOrWhitespace;
+    }
+    if (text.size() > kMaxChatMessageBytes) {
+        if (errorReason) {
+            *errorReason = "Chat message exceeds 1024 UTF-8 bytes limit";
+        }
+        return ChatValidationResult::TooLong;
+    }
+
+    bool hasNonWhitespace = false;
+    size_t i = 0;
+    while (i < text.size()) {
+        const uint8_t b0 = static_cast<uint8_t>(text[i]);
+        uint32_t cp = 0;
+        if (b0 < 0x80u) {
+            if (b0 < 0x20u && b0 != '\n' && b0 != '\t') {
+                if (errorReason) {
+                    *errorReason = "Chat message contains forbidden control characters";
+                }
+                return ChatValidationResult::ForbiddenControlChar;
+            }
+            cp = b0;
+            i += 1;
+        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1 >= text.size()) {
+                if (errorReason) {
+                    *errorReason = "Chat message contains invalid UTF-8";
+                }
+                return ChatValidationResult::InvalidUtf8;
+            }
+            const uint8_t b1 = static_cast<uint8_t>(text[i + 1]);
+            if ((b1 & 0xC0u) != 0x80u) {
+                if (errorReason) {
+                    *errorReason = "Chat message contains invalid UTF-8";
+                }
+                return ChatValidationResult::InvalidUtf8;
+            }
+            cp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6) | static_cast<uint32_t>(b1 & 0x3Fu);
+            i += 2;
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2 >= text.size()) {
+                if (errorReason) {
+                    *errorReason = "Chat message contains invalid UTF-8";
+                }
+                return ChatValidationResult::InvalidUtf8;
+            }
+            const uint8_t b1 = static_cast<uint8_t>(text[i + 1]);
+            const uint8_t b2 = static_cast<uint8_t>(text[i + 2]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u ||
+                (b0 == 0xE0u && b1 < 0xA0u) ||
+                (b0 == 0xEDu && b1 >= 0xA0u)) {
+                if (errorReason) {
+                    *errorReason = "Chat message contains invalid UTF-8";
+                }
+                return ChatValidationResult::InvalidUtf8;
+            }
+            cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
+                 (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
+                 static_cast<uint32_t>(b2 & 0x3Fu);
+            i += 3;
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3 >= text.size()) {
+                if (errorReason) {
+                    *errorReason = "Chat message contains invalid UTF-8";
+                }
+                return ChatValidationResult::InvalidUtf8;
+            }
+            const uint8_t b1 = static_cast<uint8_t>(text[i + 1]);
+            const uint8_t b2 = static_cast<uint8_t>(text[i + 2]);
+            const uint8_t b3 = static_cast<uint8_t>(text[i + 3]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u ||
+                (b0 == 0xF0u && b1 < 0x90u) ||
+                (b0 == 0xF4u && b1 > 0x8Fu)) {
+                if (errorReason) {
+                    *errorReason = "Chat message contains invalid UTF-8";
+                }
+                return ChatValidationResult::InvalidUtf8;
+            }
+            cp = (static_cast<uint32_t>(b0 & 0x07u) << 18) |
+                 (static_cast<uint32_t>(b1 & 0x3Fu) << 12) |
+                 (static_cast<uint32_t>(b2 & 0x3Fu) << 6) |
+                 static_cast<uint32_t>(b3 & 0x3Fu);
+            i += 4;
+        } else {
+            if (errorReason) {
+                *errorReason = "Chat message contains invalid UTF-8";
+            }
+            return ChatValidationResult::InvalidUtf8;
+        }
+
+        if (!isUnicodeWhitespace(cp)) {
+            hasNonWhitespace = true;
+        }
+    }
+
+    if (!hasNonWhitespace) {
+        if (errorReason) {
+            *errorReason = "Chat message must not be empty";
+        }
+        return ChatValidationResult::EmptyOrWhitespace;
+    }
+
+    if (errorReason) {
+        errorReason->clear();
+    }
+    return ChatValidationResult::Valid;
+}
+
 std::vector<uint8_t> encodeCmdRoomJoin(uint32_t targetRoomId) {
     std::vector<uint8_t> out;
     out.reserve(4);
@@ -744,6 +882,73 @@ std::vector<uint8_t> encodeCmdDisconnect(ErrorCode code, std::string_view reason
     util::writeU16BE(out, static_cast<uint16_t>(code));
     out.push_back(static_cast<uint8_t>(rlen));
     out.insert(out.end(), reason.begin(), reason.begin() + static_cast<ptrdiff_t>(rlen));
+    return out;
+}
+
+std::optional<std::vector<uint8_t>> encodeCmdChatMessage(std::string_view text) {
+    if (text.size() < kMinChatMessageBytes || text.size() > kMaxChatMessageBytes) {
+        return std::nullopt;
+    }
+    std::vector<uint8_t> out;
+    out.reserve(2 + text.size());
+    util::writeU16BE(out, static_cast<uint16_t>(text.size()));
+    out.insert(out.end(), text.begin(), text.end());
+    return out;
+}
+
+std::optional<std::vector<uint8_t>> encodeCmdChatMessageS2C(uint8_t flags, uint32_t roomId, const ChatMessage& msg) {
+    const uint8_t wireFlags = msg.isSystem ? static_cast<uint8_t>(flags | ChatFlags::IsSystem) : flags;
+    const bool hasSysData = (wireFlags & ChatFlags::HasSystemData) != 0;
+    if (hasSysData && (wireFlags & ChatFlags::IsSystem) == 0) {
+        return std::nullopt;
+    }
+    if (msg.senderNick.size() > kMaxNicknameBytes) {
+        return std::nullopt;
+    }
+    const size_t maxTextLen = hasSysData ? kMaxSystemEventTextBytes : kMaxChatMessageBytes;
+    if (msg.text.size() < kMinChatMessageBytes || msg.text.size() > maxTextLen) {
+        return std::nullopt;
+    }
+    if (hasSysData) {
+        if (msg.systemEvent.actorNick.size() > kMaxNicknameBytes ||
+            msg.systemEvent.targetNick.size() > kMaxNicknameBytes ||
+            msg.systemEvent.roomName.size() > kMaxRoomNameBytes ||
+            msg.systemEvent.fromRoomName.size() > kMaxRoomNameBytes ||
+            msg.systemEvent.toRoomName.size() > kMaxRoomNameBytes) {
+            return std::nullopt;
+        }
+    }
+
+    const size_t baseLen = 20 + msg.senderNick.size() + msg.text.size();
+    size_t totalLen = baseLen;
+    if (hasSysData) {
+        totalLen += 7 + msg.systemEvent.actorNick.size() + msg.systemEvent.targetNick.size() +
+                    msg.systemEvent.roomName.size() + msg.systemEvent.fromRoomName.size() +
+                    msg.systemEvent.toRoomName.size();
+        if (totalLen > kMaxChatPayloadBytes) {
+            return std::nullopt;
+        }
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve(totalLen);
+    out.push_back(wireFlags);
+    util::writeU32BE(out, roomId);
+    util::writeU32BE(out, msg.senderId);
+    util::writeU64BE(out, msg.timestampMs);
+    appendLen8Str(out, msg.senderNick);
+    util::writeU16BE(out, static_cast<uint16_t>(msg.text.size()));
+    out.insert(out.end(), msg.text.begin(), msg.text.end());
+
+    if (hasSysData) {
+        out.push_back(static_cast<uint8_t>(msg.systemEvent.eventType));
+        out.push_back(msg.systemEvent.flag ? 0x01 : 0x00);
+        appendLen8Str(out, msg.systemEvent.actorNick);
+        appendLen8Str(out, msg.systemEvent.targetNick);
+        appendLen8Str(out, msg.systemEvent.roomName);
+        appendLen8Str(out, msg.systemEvent.fromRoomName);
+        appendLen8Str(out, msg.systemEvent.toRoomName);
+    }
     return out;
 }
 
@@ -860,6 +1065,70 @@ std::optional<CmdDisconnectData> decodeCmdDisconnect(std::span<const uint8_t> pa
     const uint8_t len = payload[2];
     if (3u + len != payload.size()) return std::nullopt;
     out.reason.assign(reinterpret_cast<const char*>(payload.data() + 3), len);
+    return out;
+}
+
+std::optional<ChatMessageNotice> decodeCmdChatMessage(std::span<const uint8_t> payload) {
+    // Flags(1) | RoomID(4) | SenderUserID(4) | TimestampMs(8) | NickLen(1) | Nick | TextLen(2) | Text [+ SystemEventBlock]
+    if (payload.size() < 21 || payload.size() > kMaxChatPayloadBytes) {
+        return std::nullopt;
+    }
+    ChatMessageNotice out;
+    out.flags = payload[0];
+    const bool isSystem = (out.flags & ChatFlags::IsSystem) != 0;
+    const bool hasSysData = (out.flags & ChatFlags::HasSystemData) != 0;
+    if (hasSysData && !isSystem) {
+        return std::nullopt;
+    }
+
+    out.roomId = util::readU32BE(payload.data() + 1);
+    out.message.senderId = util::readU32BE(payload.data() + 5);
+    out.message.timestampMs = util::readU64BE(payload.data() + 9);
+    const uint8_t nickLen = payload[17];
+    if (nickLen > kMaxNicknameBytes || 18u + nickLen + 2u > payload.size()) {
+        return std::nullopt;
+    }
+    size_t pos = 18;
+    out.message.senderNick.assign(reinterpret_cast<const char*>(payload.data() + pos), nickLen);
+    pos += nickLen;
+
+    const uint16_t textLen = util::readU16BE(payload.data() + pos);
+    pos += 2;
+    const size_t maxTextLen = hasSysData ? kMaxSystemEventTextBytes : kMaxChatMessageBytes;
+    if (textLen < kMinChatMessageBytes || textLen > maxTextLen || pos + textLen > payload.size()) {
+        return std::nullopt;
+    }
+    out.message.text.assign(reinterpret_cast<const char*>(payload.data() + pos), textLen);
+    pos += textLen;
+    out.message.isSystem = isSystem;
+
+    if (hasSysData) {
+        if (pos + 2 > payload.size()) {
+            return std::nullopt;
+        }
+        const uint8_t rawEventType = payload[pos++];
+        const uint8_t flagByte = payload[pos++];
+        if (flagByte > 1) {
+            return std::nullopt;
+        }
+        out.message.systemEvent.eventType =
+            (rawEventType <= static_cast<uint8_t>(SystemEventType::UserBanned))
+                ? static_cast<SystemEventType>(rawEventType)
+                : SystemEventType::None;
+        out.message.systemEvent.flag = (flagByte == 1);
+
+        if (!readLen8Str(payload, pos, kMaxNicknameBytes, out.message.systemEvent.actorNick) ||
+            !readLen8Str(payload, pos, kMaxNicknameBytes, out.message.systemEvent.targetNick) ||
+            !readLen8Str(payload, pos, kMaxRoomNameBytes, out.message.systemEvent.roomName) ||
+            !readLen8Str(payload, pos, kMaxRoomNameBytes, out.message.systemEvent.fromRoomName) ||
+            !readLen8Str(payload, pos, kMaxRoomNameBytes, out.message.systemEvent.toRoomName)) {
+            return std::nullopt;
+        }
+    }
+
+    if (pos != payload.size()) {
+        return std::nullopt;
+    }
     return out;
 }
 

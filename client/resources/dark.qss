@@ -23,7 +23,7 @@ QToolTip {
     padding: 4px 8px;
 }
 
-QFrame#panelCard, QWidget#controlDock, QWidget#topConnectBar {
+QFrame#panelCard, QWidget#controlDock, QWidget#topConnectBar, QFrame#chatPanel {
     background-color: #171A21;
     border: 1px solid #2D3343;
     border-radius: 8px;
@@ -59,7 +59,7 @@ QGroupBox::title {
     font-weight: 600;
 }
 
-QTreeWidget, QListWidget, QLineEdit, QComboBox, QTextEdit, QPlainTextEdit {
+QTreeWidget, QListWidget, QTextBrowser, QLineEdit, QComboBox, QTextEdit, QPlainTextEdit {
     background-color: #171A21;
     border: 1px solid #2D3343;
     border-radius: 6px;
@@ -67,6 +67,29 @@ QTreeWidget, QListWidget, QLineEdit, QComboBox, QTextEdit, QPlainTextEdit {
     padding: 5px 8px;
     selection-background-color: #2563EB;
     selection-color: #FFFFFF;
+}
+
+QTextBrowser#chatHistoryView {
+    background-color: #0F1115;
+    border: 1px solid #232836;
+    border-radius: 6px;
+    padding: 6px 8px;
+    color: #E6EAF2;
+}
+
+QSplitter::handle {
+    background-color: transparent;
+}
+
+QSplitter::handle:horizontal {
+    width: 6px;
+    margin: 8px 1px;
+    border-radius: 2px;
+    background-color: #1E2330;
+}
+
+QSplitter::handle:horizontal:hover {
+    background-color: #3B82F6;
 }
 
 QComboBox {
@@ -106,7 +129,7 @@ QTreeWidget::item:selected {
     color: #E6EAF2;
 }
 
-QLineEdit:focus, QComboBox:focus, QComboBox:on, QSpinBox:focus, QTextEdit:focus {
+QLineEdit:focus, QComboBox:focus, QComboBox:on, QSpinBox:focus, QTextEdit:focus, QTextBrowser#chatHistoryView:focus {
     border-color: #3B82F6;
 }
 
@@ -284,6 +307,20 @@ QPushButton:disabled {
     border-color: #232836;
 }
 
+QPushButton#chatHeaderBtn {
+    background-color: #222733;
+    border: 1px solid #2D3343;
+    border-radius: 5px;
+    color: #8B95A7;
+    padding: 3px 8px;
+    font-size: 12px;
+}
+
+QPushButton#chatHeaderBtn:hover {
+    background-color: #2D3343;
+    color: #E6EAF2;
+}
+
 QPushButton#primaryButton {
     background-color: #3B82F6;
     border-color: #3B82F6;
@@ -294,6 +331,12 @@ QPushButton#primaryButton {
 QPushButton#primaryButton:hover {
     background-color: #2563EB;
     border-color: #2563EB;
+}
+
+QPushButton#primaryButton:disabled {
+    background-color: #1E293B;
+    border-color: #2D3343;
+    color: #64748B;
 }
 
 QPushButton#dangerButton, QPushButton:checked#muteButton, QPushButton:checked#deafenButton {
@@ -307,7 +350,7 @@ QPushButton:checked#muteButton:hover, QPushButton:checked#deafenButton:hover {
     background-color: #DC2626;
 }
 
-QPushButton:checked#overlayButton, QPushButton:checked#loopbackButton {
+QPushButton:checked#overlayButton, QPushButton:checked#loopbackButton, QPushButton:checked#chatToggleBtn {
     background-color: #3B82F6;
     border-color: #3B82F6;
     color: #FFFFFF;

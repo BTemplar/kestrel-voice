@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(kvp_client_suite VERSION 0.1.0 LANGUAGES C CXX)
+set(KVP_PROTOCOL_VERSION "1.1.0")
+set(KVP_CORE_VERSION "${KVP_PROTOCOL_VERSION}")
+set(KVP_CLIENT_VERSION "1.3.1")
+
+project(kvp_client_suite VERSION ${KVP_CLIENT_VERSION} LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -127,7 +131,15 @@ if(KVP_CORE_SOURCES)
     endif()
 
     add_library(kvp_core STATIC ${KVP_CORE_SOURCES})
-    set_target_properties(kvp_core PROPERTIES OUTPUT_NAME "kvp_core")
+    set_target_properties(kvp_core PROPERTIES
+        OUTPUT_NAME "kvp_core"
+        VERSION "${KVP_PROTOCOL_VERSION}"
+    )
+    target_compile_definitions(kvp_core
+        PUBLIC
+            KVP_PROTOCOL_VERSION="${KVP_PROTOCOL_VERSION}"
+            KVP_CORE_VERSION="${KVP_PROTOCOL_VERSION}"
+    )
     target_link_libraries(kvp_core
         PUBLIC
             kvp_build_options
@@ -162,7 +174,15 @@ file(GLOB_RECURSE KVP_MOCK_SOURCES CONFIGURE_DEPENDS
 
 if(KVP_MOCK_SOURCES)
     add_library(kvp_mock STATIC ${KVP_MOCK_SOURCES})
-    set_target_properties(kvp_mock PROPERTIES OUTPUT_NAME "kvp_mock")
+    set_target_properties(kvp_mock PROPERTIES
+        OUTPUT_NAME "kvp_mock"
+        VERSION "${KVP_PROTOCOL_VERSION}"
+    )
+    target_compile_definitions(kvp_mock
+        PUBLIC
+            KVP_PROTOCOL_VERSION="${KVP_PROTOCOL_VERSION}"
+            KVP_CORE_VERSION="${KVP_PROTOCOL_VERSION}"
+    )
     target_link_libraries(kvp_mock PUBLIC kvp_build_options)
 endif()
 
@@ -195,12 +215,16 @@ if(KVP_BUILD_UI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
     )
     set_target_properties(kvp_client PROPERTIES
         OUTPUT_NAME "kvp_client"
+        VERSION "${KVP_CLIENT_VERSION}"
         WIN32_EXECUTABLE TRUE
     )
 
     target_link_libraries(kvp_client PRIVATE
         kvp_build_options
         Qt6::Widgets
+    )
+    target_compile_definitions(kvp_client PRIVATE
+        KVP_CLIENT_VERSION="${KVP_CLIENT_VERSION}"
     )
 
     if(KVP_USE_MOCK_CORE)

@@ -1,5 +1,6 @@
 #include "ui/MainWindow.h"
 #include "ui/AboutDialog.h"
+#include "ui/ChatMessageFormatter.h"
 #include "ui/QtCoreBridge.h"
 #include "ui/RoomTreeWidget.h"
 #include "ui/SettingsDialog.h"
@@ -13,6 +14,7 @@
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -21,10 +23,16 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QShowEvent>
 #include <QSignalBlocker>
+#include <QSplitter>
 #include <QStatusBar>
 #include <QStyle>
+#include <QTextBlock>
+#include <QTextBrowser>
+#include <QTextCursor>
+#include <QTextDocument>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -38,6 +46,56 @@ QString formatHostPort(const QString& host, uint16_t port) {
         ? QStringLiteral("[%1]").arg(host)
         : host;
     return QStringLiteral("%1:%2").arg(formattedHost).arg(port);
+}
+
+QString formatChatTimestamp(uint64_t timestampMs) {
+    const QDateTime dt = (timestampMs > 0)
+        ? QDateTime::fromMSecsSinceEpoch(static_cast<qint64>(timestampMs)).toLocalTime()
+        : QDateTime::currentDateTime();
+    return dt.toString(QStringLiteral("HH:mm:ss"));
+}
+
+QString escapeAndFormatChatBody(const QString& text) {
+    QString escaped = text.toHtmlEscaped();
+    escaped.replace(QStringLiteral("\r\n"), QStringLiteral("<br/>"));
+    escaped.replace(QLatin1Char('\n'), QStringLiteral("<br/>"));
+    escaped.replace(QLatin1Char('\t'), QStringLiteral("&nbsp;&nbsp;&nbsp;&nbsp;"));
+    return escaped;
+}
+
+bool isChatRelatedError(kvp::ErrorCode code, const QString& details) {
+    if (code != kvp::ErrorCode::InternalError) {
+        return false;
+    }
+    const QString lower = details.toLower();
+    return lower.contains(QStringLiteral("chat")) ||
+           lower.contains(QStringLiteral("rate limit")) ||
+           lower.contains(QStringLiteral("чат"));
+}
+
+QString localizeChatErrorNotice(const QString& details) {
+    const QString lower = details.toLower();
+    if (lower.contains(QStringLiteral("rate limit"))) {
+        return trUi("Слишком частая отправка сообщений (лимит: 5 сообщений, далее 1 в секунду).",
+                    "Too many messages sent (rate limit: 5 burst, 1 per second).");
+    }
+    if (lower.contains(QStringLiteral("1024"))) {
+        return trUi("Сообщение превышает ограничение в 1024 байта UTF-8.",
+                    "Chat message exceeds the 1024 UTF-8 byte limit.");
+    }
+    if (lower.contains(QStringLiteral("control"))) {
+        return trUi("Сообщение содержит недопустимые управляющие символы.",
+                    "Chat message contains forbidden control characters.");
+    }
+    if (lower.contains(QStringLiteral("utf-8"))) {
+        return trUi("Сообщение содержит некорректную последовательность UTF-8.",
+                    "Chat message contains invalid UTF-8.");
+    }
+    if (lower.contains(QStringLiteral("empty"))) {
+        return trUi("Сообщение чата не может быть пустым.",
+                    "Chat message cannot be empty.");
+    }
+    return details;
 }
 
 } // namespace
@@ -57,7 +115,7 @@ MainWindow::MainWindow(std::unique_ptr<kvp::IVoiceCoreEngine> engine,
     setCurrentUiLanguage(prefs_.language);
     setWindowTitle(QStringLiteral("Kestrel Voice"));
     setWindowIcon(buildAppIcon());
-    resize(860, 620);
+    resize(980, 640);
     setMinimumSize(720, 480);
 
     // Загружаем сохранённые настройки аудио в движок
@@ -75,10 +133,20 @@ MainWindow::MainWindow(std::unique_ptr<kvp::IVoiceCoreEngine> engine,
     updateStatusBadge(engine_->getConnectionState());
     updateAntiLossBadge(kvp::AntiLossLevel::Normal);
     syncUiFromAudioSettings(mergedAudio);
+    updateChatPanelHeader();
+    updateChatInputAvailability();
+    updateChatByteCounter();
 
-    overlay_->configure(prefs_.overlayCorner, prefs_.overlayOpacityPercent);
+    overlay_->configure(prefs_.overlayCorner, prefs_.overlayOpacityPercent,
+                        prefs_.overlayShowChatMessages, prefs_.overlayChatDurationSec);
     overlayBtn_->setChecked(prefs_.overlayEnabled);
     overlay_->setVisible(prefs_.overlayEnabled);
+
+    {
+        const QSignalBlocker blocker(chatToggleBtn_);
+        chatToggleBtn_->setChecked(prefs_.chatPanelVisible);
+    }
+    chatPanel_->setVisible(prefs_.chatPanelVisible);
 
     syncHotkeysFromPrefs();
     hotkeys_->start();
@@ -164,9 +232,81 @@ void MainWindow::setupUi() {
 
     rootLayout->addWidget(topBar);
 
-    // 2. Дерево комнат и участников
-    roomTree_ = new RoomTreeWidget(central);
-    rootLayout->addWidget(roomTree_, 1);
+    // 2. Центральная область: дерево комнат + панель текстового чата комнаты
+    centerSplitter_ = new QSplitter(Qt::Horizontal, central);
+    centerSplitter_->setChildrenCollapsible(false);
+
+    roomTree_ = new RoomTreeWidget(centerSplitter_);
+    roomTree_->setMinimumWidth(240);
+    centerSplitter_->addWidget(roomTree_);
+
+    chatPanel_ = new QFrame(centerSplitter_);
+    chatPanel_->setObjectName(QStringLiteral("chatPanel"));
+    chatPanel_->setMinimumWidth(260);
+    auto* chatLayout = new QVBoxLayout(chatPanel_);
+    chatLayout->setContentsMargins(10, 8, 10, 10);
+    chatLayout->setSpacing(8);
+
+    auto* chatHeaderRow = new QHBoxLayout();
+    chatHeaderRow->setSpacing(6);
+    chatTitleLabel_ = new QLabel(trUi("Чат комнаты", "Room Chat"), chatPanel_);
+    QFont ctf = chatTitleLabel_->font();
+    ctf.setBold(true);
+    chatTitleLabel_->setFont(ctf);
+    chatHeaderRow->addWidget(chatTitleLabel_, 1);
+
+    chatClearBtn_ = new QPushButton(trUi("Очистить", "Clear"), chatPanel_);
+    chatClearBtn_->setObjectName(QStringLiteral("chatHeaderBtn"));
+    chatClearBtn_->setToolTip(trUi("Очистить историю чата", "Clear chat history"));
+    chatHeaderRow->addWidget(chatClearBtn_);
+
+    chatHideBtn_ = new QPushButton(QStringLiteral("×"), chatPanel_);
+    chatHideBtn_->setObjectName(QStringLiteral("chatHeaderBtn"));
+    chatHideBtn_->setFixedWidth(26);
+    chatHideBtn_->setToolTip(trUi("Скрыть панель чата", "Hide chat panel"));
+    chatHeaderRow->addWidget(chatHideBtn_);
+
+    chatLayout->addLayout(chatHeaderRow);
+
+    chatView_ = new QTextBrowser(chatPanel_);
+    chatView_->setObjectName(QStringLiteral("chatHistoryView"));
+    chatView_->setReadOnly(true);
+    chatView_->setOpenExternalLinks(true);
+    chatView_->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::LinksAccessibleByMouse);
+    chatView_->setPlaceholderText(
+        trUi("Здесь появятся сообщения текущей комнаты и системные события.",
+             "Messages and system events for the current room will appear here."));
+    chatLayout->addWidget(chatView_, 1);
+
+    auto* chatInputRow = new QHBoxLayout();
+    chatInputRow->setSpacing(6);
+
+    chatInput_ = new QLineEdit(chatPanel_);
+    chatInput_->setClearButtonEnabled(true);
+    chatInputRow->addWidget(chatInput_, 1);
+
+    chatByteLabel_ = new QLabel(QStringLiteral("0/1024"), chatPanel_);
+    chatByteLabel_->setObjectName(QStringLiteral("secondaryLabel"));
+    QFont bf = chatByteLabel_->font();
+    bf.setPointSize(std::max(8, bf.pointSize() - 2));
+    chatByteLabel_->setFont(bf);
+    chatByteLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    chatByteLabel_->setMinimumWidth(52);
+    chatInputRow->addWidget(chatByteLabel_);
+
+    chatSendBtn_ = new QPushButton(trUi("Отправить", "Send"), chatPanel_);
+    chatSendBtn_->setObjectName(QStringLiteral("primaryButton"));
+    chatSendBtn_->setMinimumWidth(88);
+    chatInputRow->addWidget(chatSendBtn_);
+
+    chatLayout->addLayout(chatInputRow);
+
+    centerSplitter_->addWidget(chatPanel_);
+    centerSplitter_->setStretchFactor(0, 1);
+    centerSplitter_->setStretchFactor(1, 1);
+    centerSplitter_->setSizes({470, 470});
+
+    rootLayout->addWidget(centerSplitter_, 1);
 
     // 3. Нижняя панель управления (Control Dock)
     auto* dock = new QFrame(central);
@@ -245,6 +385,12 @@ void MainWindow::setupUi() {
     row2->addWidget(bitrateLabel_);
     row2->addStretch(1);
 
+    chatToggleBtn_ = new QPushButton(trUi("Чат", "Chat"), dock);
+    chatToggleBtn_->setObjectName(QStringLiteral("chatToggleBtn"));
+    chatToggleBtn_->setCheckable(true);
+    chatToggleBtn_->setToolTip(trUi("Показать / скрыть панель чата", "Show / hide chat panel"));
+    row2->addWidget(chatToggleBtn_);
+
     overlayBtn_ = new QPushButton(trUi("Оверлей", "Overlay"), dock);
     overlayBtn_->setObjectName(QStringLiteral("overlayButton"));
     overlayBtn_->setCheckable(true);
@@ -316,6 +462,30 @@ void MainWindow::retranslateUi() {
                                           : trUi("Отключиться", "Disconnect"));
     }
     updateStatusBadge(connState_);
+
+    updateChatPanelHeader();
+    if (chatClearBtn_) {
+        chatClearBtn_->setText(trUi("Очистить", "Clear"));
+        chatClearBtn_->setToolTip(trUi("Очистить историю чата", "Clear chat history"));
+    }
+    if (chatHideBtn_) {
+        chatHideBtn_->setToolTip(trUi("Скрыть панель чата", "Hide chat panel"));
+    }
+    if (chatView_) {
+        chatView_->setPlaceholderText(
+            trUi("Здесь появятся сообщения текущей комнаты и системные события.",
+                 "Messages and system events for the current room will appear here."));
+    }
+    if (chatSendBtn_) {
+        chatSendBtn_->setText(trUi("Отправить", "Send"));
+    }
+    if (chatToggleBtn_) {
+        chatToggleBtn_->setText(trUi("Чат", "Chat"));
+        chatToggleBtn_->setToolTip(trUi("Показать / скрыть панель чата", "Show / hide chat panel"));
+    }
+    updateChatInputAvailability();
+    updateChatByteCounter();
+    rebuildChatView();
 
     if (micMeter_) {
         micMeter_->setToolTip(
@@ -413,6 +583,18 @@ void MainWindow::connectSignals() {
     connect(deafenBtn_, &QPushButton::toggled, this, &MainWindow::onDeafenToggled);
     connect(radioPresetCombo_, qOverload<int>(&QComboBox::currentIndexChanged),
             this, &MainWindow::onOutgoingRadioChanged);
+    connect(chatToggleBtn_, &QPushButton::toggled, this, &MainWindow::onChatPanelToggled);
+    connect(chatClearBtn_, &QPushButton::clicked, this, &MainWindow::onClearChatClicked);
+    connect(chatHideBtn_, &QPushButton::clicked, this, [this]() {
+        if (chatToggleBtn_) {
+            chatToggleBtn_->setChecked(false);
+        } else {
+            onChatPanelToggled(false);
+        }
+    });
+    connect(chatSendBtn_, &QPushButton::clicked, this, &MainWindow::onSendChatClicked);
+    connect(chatInput_, &QLineEdit::returnPressed, this, &MainWindow::onSendChatClicked);
+    connect(chatInput_, &QLineEdit::textChanged, this, &MainWindow::onChatInputTextChanged);
     connect(overlayBtn_, &QPushButton::toggled, this, &MainWindow::onOverlayToggled);
     connect(settingsBtn_, &QPushButton::clicked, this, &MainWindow::onOpenSettingsClicked);
     connect(aboutBtn_, &QPushButton::clicked, this, &MainWindow::onOpenAboutClicked);
@@ -436,6 +618,8 @@ void MainWindow::connectSignals() {
             this, &MainWindow::onUserUpdated, Qt::QueuedConnection);
     connect(bridge_, &QtCoreBridge::userSpeakingChanged,
             this, &MainWindow::onUserSpeakingChanged, Qt::QueuedConnection);
+    connect(bridge_, &QtCoreBridge::chatMessageReceived,
+            this, &MainWindow::onChatMessageReceived, Qt::QueuedConnection);
     connect(bridge_, &QtCoreBridge::inputLevelMeter,
             this, &MainWindow::onInputLevelMeter, Qt::QueuedConnection);
     connect(bridge_, &QtCoreBridge::telemetryUpdated,
@@ -529,6 +713,12 @@ void MainWindow::showEvent(QShowEvent* event) {
         const auto t = *pendingTelemetry_;
         pendingTelemetry_.reset();
         applyTelemetryToUi(t);
+    }
+    if (chatAutoScrollPending_ && chatView_) {
+        chatAutoScrollPending_ = false;
+        if (auto* sb = chatView_->verticalScrollBar()) {
+            sb->setValue(sb->maximum());
+        }
     }
     updateLocalTxBadge();
 }
@@ -723,6 +913,88 @@ void MainWindow::onOverlayToggled(bool checked) {
     }
 }
 
+void MainWindow::onChatPanelToggled(bool checked) {
+    prefs_.chatPanelVisible = checked;
+    settingsStore_.savePreferences(prefs_);
+    if (chatToggleBtn_ && chatToggleBtn_->isChecked() != checked) {
+        const QSignalBlocker blocker(chatToggleBtn_);
+        chatToggleBtn_->setChecked(checked);
+    }
+    if (chatPanel_) {
+        chatPanel_->setVisible(checked);
+    }
+    if (checked && chatView_) {
+        if (auto* sb = chatView_->verticalScrollBar()) {
+            sb->setValue(sb->maximum());
+        }
+        if (chatInput_ && chatInput_->isEnabled()) {
+            chatInput_->setFocus();
+        }
+    }
+}
+
+void MainWindow::onClearChatClicked() {
+    chatHistory_.clear();
+    if (chatView_) {
+        chatView_->clear();
+    }
+}
+
+void MainWindow::onSendChatClicked() {
+    if (!engine_ || !chatInput_) {
+        return;
+    }
+    if (connState_ != kvp::ConnectionState::Connected &&
+        connState_ != kvp::ConnectionState::Roaming) {
+        return;
+    }
+
+    const QString rawText = chatInput_->text();
+    if (rawText.trimmed().isEmpty()) {
+        return;
+    }
+
+    const QByteArray utf8 = rawText.toUtf8();
+    if (static_cast<size_t>(utf8.size()) > kvp::kMaxChatMessageBytes) {
+        ChatEntry notice;
+        notice.kind = ChatEntry::Kind::LocalNotice;
+        notice.text = trUi("Сообщение превышает лимит в %1 байт UTF-8 (%2 байт).",
+                           "Message exceeds the %1 UTF-8 byte limit (%2 bytes).")
+                          .arg(kvp::kMaxChatMessageBytes)
+                          .arg(utf8.size());
+        notice.timestampMs = static_cast<uint64_t>(QDateTime::currentMSecsSinceEpoch());
+        appendChatEntry(notice, true);
+        return;
+    }
+
+    for (char c : utf8) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20 && uc != '\n' && uc != '\t') {
+            ChatEntry notice;
+            notice.kind = ChatEntry::Kind::LocalNotice;
+            notice.text = trUi("Сообщение содержит недопустимые управляющие символы.",
+                               "Message contains forbidden control characters.");
+            notice.timestampMs = static_cast<uint64_t>(QDateTime::currentMSecsSinceEpoch());
+            appendChatEntry(notice, true);
+            return;
+        }
+    }
+
+    engine_->sendChatMessage(utf8.toStdString());
+    chatInput_->clear();
+    updateChatByteCounter();
+    if (chatView_) {
+        if (auto* sb = chatView_->verticalScrollBar()) {
+            sb->setValue(sb->maximum());
+        }
+    }
+}
+
+void MainWindow::onChatInputTextChanged(const QString& /*text*/) {
+    updateChatByteCounter();
+    updateChatInputAvailability();
+}
+
 void MainWindow::onOpenSettingsClicked() {
     SettingsDialog dlg(engine_.get(), prefs_, bookmarks_, roomTree_->rooms(), this);
     activeSettingsDlg_ = &dlg;
@@ -738,8 +1010,10 @@ void MainWindow::onOpenSettingsClicked() {
                 const bool autoStartChanged = (prefs_.autoStartWithOs != newPrefs.autoStartWithOs);
                 const bool themeChanged = (prefs_.darkThemeEnabled != newPrefs.darkThemeEnabled);
                 const bool languageChanged = (prefs_.language != newPrefs.language);
+                const bool chatVisible = prefs_.chatPanelVisible;
 
                 prefs_ = newPrefs;
+                prefs_.chatPanelVisible = chatVisible;
                 bookmarks_ = newBookmarks;
                 setCurrentUiLanguage(prefs_.language);
 
@@ -763,7 +1037,8 @@ void MainWindow::onOpenSettingsClicked() {
                 updateLocalTxBadge();
 
                 if (overlay_) {
-                    overlay_->configure(prefs_.overlayCorner, prefs_.overlayOpacityPercent);
+                    overlay_->configure(prefs_.overlayCorner, prefs_.overlayOpacityPercent,
+                                        prefs_.overlayShowChatMessages, prefs_.overlayChatDurationSec);
                     overlayBtn_->setChecked(prefs_.overlayEnabled);
                     overlay_->setVisible(prefs_.overlayEnabled);
                 }
@@ -791,6 +1066,7 @@ void MainWindow::onOpenAboutClicked() {
 }
 
 void MainWindow::onConnectionStateChanged(kvp::ConnectionState state) {
+    const kvp::ConnectionState prevState = connState_;
     connState_ = state;
     updateStatusBadge(state);
     updateTrayState();
@@ -808,13 +1084,18 @@ void MainWindow::onConnectionStateChanged(kvp::ConnectionState state) {
     }
 
     if (disconnected) {
+        const bool shouldNotifyDisconnect = wasConnectedInSession_;
+        wasConnectedInSession_ = false;
         selfUserId_ = 0;
+        currentRoomId_ = 0;
+        currentRoomName_.clear();
         selfSpeaking_ = false;
         pendingTelemetry_.reset();
         lastTelemetry_.reset();
         roomTree_->clearAll();
         if (overlay_) {
             overlay_->setUsers({});
+            overlay_->clearChatMessages();
         }
         rttLabel_->setText(trUi("RTT: -- мс", "RTT: -- ms"));
         lossLabel_->setText(trUi("Потери: --/--%", "Loss: --/--%"));
@@ -823,13 +1104,46 @@ void MainWindow::onConnectionStateChanged(kvp::ConnectionState state) {
         updateLocalTxBadge();
         lastStatusBarState_ = StatusBarState::Disconnected;
         updateStatusBarMessage();
+
+        if (shouldNotifyDisconnect) {
+            ChatEntry divider;
+            divider.kind = ChatEntry::Kind::DividerDisconnected;
+            divider.timestampMs = static_cast<uint64_t>(QDateTime::currentMSecsSinceEpoch());
+            appendChatEntry(divider);
+        }
     } else if (state == kvp::ConnectionState::Connected) {
+        wasConnectedInSession_ = true;
         lastStatusBarState_ = StatusBarState::Connected;
         updateStatusBarMessage();
+    } else if (state == kvp::ConnectionState::Reconnecting && prevState != state) {
+        ChatEntry divider;
+        divider.kind = ChatEntry::Kind::DividerReconnecting;
+        divider.timestampMs = static_cast<uint64_t>(QDateTime::currentMSecsSinceEpoch());
+        appendChatEntry(divider);
+    } else if (state == kvp::ConnectionState::Roaming && prevState != state) {
+        wasConnectedInSession_ = true;
+        ChatEntry divider;
+        divider.kind = ChatEntry::Kind::DividerRoaming;
+        divider.timestampMs = static_cast<uint64_t>(QDateTime::currentMSecsSinceEpoch());
+        appendChatEntry(divider);
     }
+
+    updateChatPanelHeader();
+    updateChatInputAvailability();
 }
 
 void MainWindow::onErrorOccurred(kvp::ErrorCode code, QString details) {
+    if (isChatRelatedError(code, details)) {
+        const QString friendlyMsg = localizeChatErrorNotice(details);
+        statusBar()->showMessage(friendlyMsg, 6000);
+        ChatEntry notice;
+        notice.kind = ChatEntry::Kind::LocalNotice;
+        notice.text = friendlyMsg;
+        notice.timestampMs = static_cast<uint64_t>(QDateTime::currentMSecsSinceEpoch());
+        appendChatEntry(notice, true);
+        return;
+    }
+
     QString title = trUi("Ошибка Kestrel Voice", "Kestrel Voice Error");
     QString hint;
 
@@ -963,6 +1277,13 @@ void MainWindow::onServerWelcome(quint32 selfUserId, quint64 selfPermissions) {
 
 void MainWindow::onRoomListUpdated(std::vector<kvp::RoomInfo> rooms) {
     roomTree_->setRooms(rooms);
+    if (currentRoomId_ != 0) {
+        const QString resolved = resolveRoomName(currentRoomId_);
+        if (resolved != currentRoomName_) {
+            currentRoomName_ = resolved;
+            updateChatPanelHeader();
+        }
+    }
 }
 
 void MainWindow::onUserListUpdated(std::vector<kvp::UserInfo> users) {
@@ -970,12 +1291,21 @@ void MainWindow::onUserListUpdated(std::vector<kvp::UserInfo> users) {
     if (overlay_) {
         overlay_->setUsers(users);
     }
+    for (const auto& u : users) {
+        if (u.isSelf || (selfUserId_ != 0 && u.id == selfUserId_)) {
+            handleSelfRoomTransition(u.roomId);
+            break;
+        }
+    }
 }
 
 void MainWindow::onUserJoined(kvp::UserInfo user) {
     roomTree_->upsertUser(user);
     if (overlay_) {
         overlay_->setUsers(roomTree_->users());
+    }
+    if (user.isSelf || (selfUserId_ != 0 && user.id == selfUserId_)) {
+        handleSelfRoomTransition(user.roomId);
     }
 }
 
@@ -988,8 +1318,9 @@ void MainWindow::onUserLeft(quint32 userId) {
 
 void MainWindow::onUserUpdated(kvp::UserInfo user) {
     roomTree_->upsertUser(user);
-    if (user.isSelf) {
+    if (user.isSelf || (selfUserId_ != 0 && user.id == selfUserId_)) {
         nickLabel_->setText(QString::fromStdString(user.nickname));
+        handleSelfRoomTransition(user.roomId);
     }
     if (overlay_) {
         overlay_->setUsers(roomTree_->users());
@@ -1004,6 +1335,23 @@ void MainWindow::onUserSpeakingChanged(quint32 userId, bool isSpeaking, kvp::Rad
     if (selfUserId_ != 0 && userId == selfUserId_) {
         selfSpeaking_ = isSpeaking;
         updateLocalTxBadge();
+    }
+}
+
+void MainWindow::onChatMessageReceived(kvp::ChatMessage msg) {
+    ChatEntry entry;
+    entry.kind = msg.isSystem ? ChatEntry::Kind::SystemEvent : ChatEntry::Kind::UserMessage;
+    entry.senderId = msg.senderId;
+    entry.senderNick = QString::fromUtf8(msg.senderNick.data(), static_cast<qsizetype>(msg.senderNick.size()));
+    entry.text = QString::fromUtf8(msg.text.data(), static_cast<qsizetype>(msg.text.size()));
+    entry.systemEvent = msg.systemEvent;
+    entry.timestampMs = msg.timestampMs;
+    entry.isSelf = (!msg.isSystem && selfUserId_ != 0 && msg.senderId == selfUserId_);
+
+    appendChatEntry(entry);
+
+    if (overlay_ && prefs_.overlayEnabled && prefs_.overlayShowChatMessages) {
+        overlay_->addChatMessage(msg, selfUserId_);
     }
 }
 
@@ -1263,6 +1611,271 @@ void MainWindow::updateTrayState() {
     } else {
         trayIcon_->setIcon(QIcon(QStringLiteral(":/kvp/tray_disconnected.png")));
         trayIcon_->setToolTip(trUi("Kestrel Voice — Отключён", "Kestrel Voice — Disconnected"));
+    }
+}
+
+QString MainWindow::resolveRoomName(uint32_t roomId) const {
+    if (roomId == 0) {
+        return {};
+    }
+    if (roomTree_) {
+        for (const auto& r : roomTree_->rooms()) {
+            if (r.id == roomId) {
+                return QString::fromUtf8(r.name.data(), static_cast<qsizetype>(r.name.size()));
+            }
+        }
+    }
+    return QStringLiteral("#%1").arg(roomId);
+}
+
+void MainWindow::handleSelfRoomTransition(uint32_t newRoomId) {
+    if (newRoomId == 0 || newRoomId == currentRoomId_) {
+        return;
+    }
+    const QString prevName = currentRoomName_;
+    const uint32_t prevId = currentRoomId_;
+    const QString nextName = resolveRoomName(newRoomId);
+
+    currentRoomId_ = newRoomId;
+    currentRoomName_ = nextName;
+    updateChatPanelHeader();
+
+    ChatEntry divider;
+    divider.timestampMs = static_cast<uint64_t>(QDateTime::currentMSecsSinceEpoch());
+    if (prevId == 0) {
+        divider.kind = ChatEntry::Kind::DividerRoomJoined;
+        divider.text = nextName;
+    } else {
+        divider.kind = ChatEntry::Kind::DividerRoomSwitched;
+        divider.auxText = prevName.isEmpty() ? resolveRoomName(prevId) : prevName;
+        divider.text = nextName;
+    }
+    appendChatEntry(divider);
+}
+
+void MainWindow::updateChatPanelHeader() {
+    if (!chatTitleLabel_) {
+        return;
+    }
+    const bool activeConn = (connState_ == kvp::ConnectionState::Connected ||
+                             connState_ == kvp::ConnectionState::Roaming);
+    if (activeConn && !currentRoomName_.isEmpty()) {
+        chatTitleLabel_->setText(
+            trUi("Чат — %1", "Chat — %1").arg(currentRoomName_));
+    } else {
+        chatTitleLabel_->setText(trUi("Чат комнаты", "Room Chat"));
+    }
+}
+
+void MainWindow::updateChatInputAvailability() {
+    if (!chatInput_ || !chatSendBtn_) {
+        return;
+    }
+    const bool canSendState = (connState_ == kvp::ConnectionState::Connected ||
+                               connState_ == kvp::ConnectionState::Roaming);
+    chatInput_->setEnabled(canSendState);
+    if (canSendState) {
+        chatInput_->setPlaceholderText(
+            trUi("Написать в чат комнаты (Enter — отправить)...",
+                 "Message room chat (Enter to send)..."));
+    } else {
+        chatInput_->setPlaceholderText(
+            trUi("Подключитесь к серверу, чтобы писать в чат",
+                 "Connect to a server to send chat messages"));
+    }
+
+    const QString text = chatInput_->text();
+    const bool nonEmpty = !text.trimmed().isEmpty();
+    const bool withinLimit = (static_cast<size_t>(text.toUtf8().size()) <= kvp::kMaxChatMessageBytes);
+    chatSendBtn_->setEnabled(canSendState && nonEmpty && withinLimit);
+}
+
+void MainWindow::updateChatByteCounter() {
+    if (!chatByteLabel_ || !chatInput_) {
+        return;
+    }
+    const qsizetype bytes = chatInput_->text().toUtf8().size();
+    chatByteLabel_->setText(QStringLiteral("%1/%2").arg(bytes).arg(kvp::kMaxChatMessageBytes));
+    if (static_cast<size_t>(bytes) > kvp::kMaxChatMessageBytes) {
+        chatByteLabel_->setStyleSheet(QStringLiteral("color: #EF4444; font-weight: 600;"));
+    } else if (static_cast<size_t>(bytes) > (kvp::kMaxChatMessageBytes * 4 / 5)) {
+        chatByteLabel_->setStyleSheet(QStringLiteral("color: #F59E0B;"));
+    } else {
+        chatByteLabel_->setStyleSheet(QString());
+    }
+}
+
+void MainWindow::appendChatEntry(const ChatEntry& entry, bool forceScrollToBottom) {
+    if (!chatView_) {
+        return;
+    }
+
+    QScrollBar* sb = chatView_->verticalScrollBar();
+    const bool wasAtBottom = !sb || sb->maximum() <= 0 || sb->value() >= (sb->maximum() - 6);
+    const int prevScrollVal = sb ? sb->value() : 0;
+
+    const bool isFirstBlock = chatHistory_.empty();
+    chatHistory_.push_back(entry);
+
+    QTextDocument* doc = chatView_->document();
+    if (chatHistory_.size() > kMaxChatHistory) {
+        chatHistory_.pop_front();
+        if (doc && doc->blockCount() > 1) {
+            const QTextBlock nextBlock = doc->begin().next();
+            const QTextBlockFormat preservedFmt = nextBlock.blockFormat();
+            QTextCursor delCursor(doc);
+            delCursor.movePosition(QTextCursor::Start);
+            delCursor.movePosition(QTextCursor::NextBlock, QTextCursor::KeepAnchor);
+            delCursor.removeSelectedText();
+            QTextCursor fixCursor(doc);
+            fixCursor.movePosition(QTextCursor::Start);
+            fixCursor.setBlockFormat(preservedFmt);
+        }
+    }
+
+    insertChatEntryIntoDocument(entry, isFirstBlock);
+
+    if (sb) {
+        if (wasAtBottom || forceScrollToBottom) {
+            sb->setValue(sb->maximum());
+            chatAutoScrollPending_ = !isVisible();
+        } else {
+            sb->setValue(std::clamp(prevScrollVal, 0, sb->maximum()));
+        }
+    }
+}
+
+void MainWindow::insertChatEntryIntoDocument(const ChatEntry& entry, bool isFirstBlock) {
+    if (!chatView_) {
+        return;
+    }
+
+    QTextDocument* doc = chatView_->document();
+    QTextCursor cursor(doc);
+    cursor.movePosition(QTextCursor::End);
+
+    QTextBlockFormat blockFmt;
+    blockFmt.setTopMargin(2);
+    blockFmt.setBottomMargin(2);
+    blockFmt.setLeftMargin(4);
+    blockFmt.setRightMargin(4);
+
+    QString html;
+    const QString ts = formatChatTimestamp(entry.timestampMs);
+
+    switch (entry.kind) {
+    case ChatEntry::Kind::UserMessage: {
+        const QString nick = entry.senderNick.isEmpty()
+            ? QStringLiteral("User #%1").arg(entry.senderId)
+            : entry.senderNick;
+        const QString nickColor = entry.isSelf ? QStringLiteral("#60A5FA") : QStringLiteral("#93C5FD");
+        html = QStringLiteral(
+                   "<span style=\"color:#64748B;\">[%1]</span> "
+                   "<span style=\"color:%2; font-weight:600;\">%3:</span> "
+                   "<span style=\"color:#E6EAF2;\">%4</span>")
+                   .arg(ts,
+                        nickColor,
+                        nick.toHtmlEscaped(),
+                        escapeAndFormatChatBody(entry.text));
+        break;
+    }
+    case ChatEntry::Kind::SystemEvent: {
+        const QString sysText = formatSystemEventText(entry.systemEvent, entry.text);
+        blockFmt.setBackground(QColor(0x16, 0x1A, 0x22));
+        blockFmt.setTopMargin(3);
+        blockFmt.setBottomMargin(3);
+        blockFmt.setLeftMargin(6);
+        blockFmt.setRightMargin(6);
+        html = QStringLiteral(
+                   "<span style=\"color:#64748B;\">[%1]</span> "
+                   "<span style=\"color:#60A5FA;\">•</span> "
+                   "<span style=\"color:#8B95A7; font-style:italic;\">%2</span>")
+                   .arg(ts, escapeAndFormatChatBody(sysText));
+        break;
+    }
+    case ChatEntry::Kind::LocalNotice: {
+        blockFmt.setBackground(QColor(0x23, 0x1B, 0x16));
+        blockFmt.setTopMargin(3);
+        blockFmt.setBottomMargin(3);
+        blockFmt.setLeftMargin(6);
+        blockFmt.setRightMargin(6);
+        html = QStringLiteral(
+                   "<span style=\"color:#64748B;\">[%1]</span> "
+                   "<span style=\"color:#F59E0B; font-weight:600;\">!</span> "
+                   "<span style=\"color:#FCD34D;\">%2</span>")
+                   .arg(ts, escapeAndFormatChatBody(entry.text));
+        break;
+    }
+    case ChatEntry::Kind::DividerRoomJoined:
+    case ChatEntry::Kind::DividerRoomSwitched:
+    case ChatEntry::Kind::DividerDisconnected:
+    case ChatEntry::Kind::DividerReconnecting:
+    case ChatEntry::Kind::DividerRoaming: {
+        blockFmt.setAlignment(Qt::AlignHCenter);
+        blockFmt.setBackground(QColor(0x1A, 0x20, 0x2C));
+        blockFmt.setTopMargin(5);
+        blockFmt.setBottomMargin(5);
+        blockFmt.setLeftMargin(8);
+        blockFmt.setRightMargin(8);
+
+        QString label;
+        QString textColor = QStringLiteral("#94A3B8");
+        if (entry.kind == ChatEntry::Kind::DividerRoomJoined) {
+            label = trUi("Подключено к комнате: %1", "Joined room: %1")
+                        .arg(entry.text.toHtmlEscaped());
+            textColor = QStringLiteral("#60A5FA");
+        } else if (entry.kind == ChatEntry::Kind::DividerRoomSwitched) {
+            label = trUi("Переход в комнату: %1 → %2", "Room changed: %1 → %2")
+                        .arg(entry.auxText.toHtmlEscaped(), entry.text.toHtmlEscaped());
+            textColor = QStringLiteral("#60A5FA");
+        } else if (entry.kind == ChatEntry::Kind::DividerDisconnected) {
+            label = trUi("Отключено от сервера", "Disconnected from server");
+            textColor = QStringLiteral("#F87171");
+        } else if (entry.kind == ChatEntry::Kind::DividerReconnecting) {
+            label = trUi("Переподключение к серверу...", "Reconnecting to server...");
+            textColor = QStringLiteral("#FBBF24");
+        } else {
+            label = trUi("Роуминг соединения...", "Connection roaming...");
+            textColor = QStringLiteral("#60A5FA");
+        }
+
+        html = QStringLiteral(
+                   "<span style=\"color:#64748B;\">── [%1]</span> "
+                   "<span style=\"color:%2; font-weight:600;\">%3</span> "
+                   "<span style=\"color:#64748B;\">──</span>")
+                   .arg(ts, textColor, label);
+        break;
+    }
+    }
+
+    if (!isFirstBlock) {
+        cursor.insertBlock(blockFmt);
+    } else {
+        cursor.setBlockFormat(blockFmt);
+    }
+    cursor.setCharFormat(QTextCharFormat{});
+    cursor.insertHtml(html);
+}
+
+void MainWindow::rebuildChatView() {
+    if (!chatView_) {
+        return;
+    }
+    QScrollBar* sb = chatView_->verticalScrollBar();
+    const bool wasAtBottom = !sb || sb->maximum() <= 0 || sb->value() >= (sb->maximum() - 6);
+    const int prevVal = sb ? sb->value() : 0;
+
+    chatView_->clear();
+    for (size_t i = 0; i < chatHistory_.size(); ++i) {
+        insertChatEntryIntoDocument(chatHistory_[i], i == 0);
+    }
+
+    if (sb) {
+        if (wasAtBottom) {
+            sb->setValue(sb->maximum());
+        } else {
+            sb->setValue(std::clamp(prevVal, 0, sb->maximum()));
+        }
     }
 }
 

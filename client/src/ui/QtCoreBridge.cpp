@@ -14,10 +14,13 @@ void QtCoreBridge::registerMetaTypes() {
         qRegisterMetaType<kvp::RadioReceiveMode>("kvp::RadioReceiveMode");
         qRegisterMetaType<kvp::ActivationMode>("kvp::ActivationMode");
         qRegisterMetaType<kvp::AntiLossLevel>("kvp::AntiLossLevel");
+        qRegisterMetaType<kvp::SystemEventType>("kvp::SystemEventType");
+        qRegisterMetaType<kvp::SystemEventData>("kvp::SystemEventData");
         qRegisterMetaType<kvp::RoomInfo>("kvp::RoomInfo");
         qRegisterMetaType<kvp::UserInfo>("kvp::UserInfo");
         qRegisterMetaType<kvp::AudioSettings>("kvp::AudioSettings");
         qRegisterMetaType<kvp::NetworkTelemetry>("kvp::NetworkTelemetry");
+        qRegisterMetaType<kvp::ChatMessage>("kvp::ChatMessage");
         qRegisterMetaType<std::optional<kvp::RadioPreset>>("std::optional<kvp::RadioPreset>");
         qRegisterMetaType<std::vector<kvp::RoomInfo>>("std::vector<kvp::RoomInfo>");
         qRegisterMetaType<std::vector<kvp::UserInfo>>("std::vector<kvp::UserInfo>");
@@ -91,6 +94,12 @@ void QtCoreBridge::onUserSpeakingChanged(uint32_t userId, bool isSpeaking, kvp::
     const quint32 uid = userId;
     QMetaObject::invokeMethod(this, [this, uid, isSpeaking, preset]() {
         emit userSpeakingChanged(uid, isSpeaking, preset);
+    }, Qt::QueuedConnection);
+}
+
+void QtCoreBridge::onChatMessage(const kvp::ChatMessage& msg) {
+    QMetaObject::invokeMethod(this, [this, msg]() {
+        emit chatMessageReceived(msg);
     }, Qt::QueuedConnection);
 }
 

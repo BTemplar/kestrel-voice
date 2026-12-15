@@ -1,8 +1,10 @@
 package proto
 
 const (
-	ProtoVersion byte = 0x01
-	DefaultPort  uint16 = 42069
+	ProtoVersion       byte   = 0x01
+	ProtocolVersionStr string = "1.1.0"
+	ClientVersion      string = "1.3.1"
+	DefaultPort        uint16 = 42069
 
 	MaxUDPDatagramBytes = 1200
 	DSCPTOSByte         = 0xB8 // EF (Expedited Forwarding)
@@ -63,6 +65,27 @@ const (
 	CmdError        byte = 0x0A
 	CmdDisconnect   byte = 0x0B
 	CmdRoomDelete   byte = 0x0C
+	CmdChatMessage  byte = 0x0D
+)
+
+// CMD_CHAT_MESSAGE Flags bits.
+const (
+	ChatFlagSystem        byte = 0x01
+	ChatFlagHasSystemData byte = 0x02
+)
+
+// CMD_CHAT_MESSAGE SystemEventType codes ([CR-006]).
+const (
+	SystemEventNone                   byte = 0
+	SystemEventUserJoined             byte = 1
+	SystemEventUserLeft               byte = 2
+	SystemEventUserMovedRoom          byte = 3
+	SystemEventUserNickChanged        byte = 4
+	SystemEventRoomCreated            byte = 5
+	SystemEventRoomDeleted            byte = 6
+	SystemEventPrioritySpeakerChanged byte = 7
+	SystemEventUserKicked             byte = 8
+	SystemEventUserBanned             byte = 9
 )
 
 // CMD_USER_STATE (S->C) EventKind.
@@ -94,7 +117,7 @@ const (
 	ModActionKick               byte = 1
 	ModActionBan                byte = 2
 	ModActionServerMute         byte = 3
-	ModActionServerUnmute       byte = 4
+	ModActionServerUnmute       byte = 0x04
 	ModActionMoveRoom           byte = 5
 	ModActionPrioritySpeakerOn  byte = 6
 	ModActionPrioritySpeakerOff byte = 7
@@ -146,6 +169,14 @@ const (
 	MinNicknameBytes    = 1
 	MaxNicknameBytes    = 32
 	MaxClaimedNicknames = 5
+
+	MinChatMessageBytes     = 1
+	MaxChatMessageBytes     = 1024
+	MaxSystemEventTextBytes = 512
+	MaxRoomNameBytes        = 64
+	MaxChatPayloadBytes     = 1155 // 14(Control) + 15(ControlInner) + 1155 + 16(AEAD) = 1200 MTU
+	ChatRateLimitBurst      = 5
+	ChatRateLimitIntervalMs int64 = 1000
 )
 
 // Header lengths.

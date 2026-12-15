@@ -225,6 +225,7 @@ public:
     void onUserLeft(uint32_t) override {}
     void onUserUpdated(const UserInfo&) override {}
     void onUserSpeakingChanged(uint32_t, bool, RadioPreset) override {}
+    void onChatMessage(const ChatMessage&) override {}
     void onInputLevelMeter(float, bool) override {}
     void onTelemetryUpdated(const NetworkTelemetry&) override {}
     void onInviteCreated(const std::string&) override {}
@@ -1483,6 +1484,7 @@ TEST_CASE("CR-003: Handshake NicknameTaken/NicknameLimitReached and connected pr
             cv.notify_all();
         }
         void onUserSpeakingChanged(uint32_t, bool, RadioPreset) override {}
+        void onChatMessage(const ChatMessage&) override {}
         void onInputLevelMeter(float, bool) override {}
         void onTelemetryUpdated(const NetworkTelemetry&) override {}
         void onInviteCreated(const std::string&) override {}

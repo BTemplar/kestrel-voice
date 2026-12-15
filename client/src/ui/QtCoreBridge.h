@@ -34,6 +34,8 @@ public:
     void onUserUpdated(const kvp::UserInfo& user) override;
     void onUserSpeakingChanged(uint32_t userId, bool isSpeaking, kvp::RadioPreset preset) override;
 
+    void onChatMessage(const kvp::ChatMessage& msg) override;
+
     void onInputLevelMeter(float rmsDb, bool vadTriggered) override;
     void onTelemetryUpdated(const kvp::NetworkTelemetry& telemetry) override;
 
@@ -52,6 +54,8 @@ signals:
     void userLeft(quint32 userId);
     void userUpdated(kvp::UserInfo user);
     void userSpeakingChanged(quint32 userId, bool isSpeaking, kvp::RadioPreset preset);
+
+    void chatMessageReceived(kvp::ChatMessage msg);
 
     void inputLevelMeter(float rmsDb, bool vadTriggered);
     void telemetryUpdated(kvp::NetworkTelemetry telemetry);

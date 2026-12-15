@@ -173,6 +173,22 @@ void KvpClientSession::deleteRoom(uint32_t roomId) {
     sendControlCommand(CmdType::RoomDelete, encodeCmdRoomDelete(roomId));
 }
 
+void KvpClientSession::sendChatMessage(const std::string& text) {
+    std::string errReason;
+    const auto validation = validateChatMessageText(text, &errReason);
+    if (validation != ChatValidationResult::Valid) {
+        if (validation != ChatValidationResult::EmptyOrWhitespace && callbacks_.onError) {
+            callbacks_.onError(ErrorCode::InternalError, errReason);
+        }
+        return;
+    }
+    auto payload = encodeCmdChatMessage(text);
+    if (!payload) {
+        return;
+    }
+    sendControlCommand(CmdType::ChatMessage, std::move(*payload));
+}
+
 void KvpClientSession::setUserPrioritySpeaker(uint32_t userId, bool enabled) {
     sendControlCommand(
         CmdType::ModAction,
@@ -834,6 +850,13 @@ void KvpClientSession::handleControlCommand(const ControlArq::ReceivedCommand& c
             auto roomId = decodeCmdRoomDelete(cmd.payload);
             if (roomId && callbacks_.onRoomDeleted) {
                 callbacks_.onRoomDeleted(*roomId);
+            }
+            break;
+        }
+        case CmdType::ChatMessage: {
+            auto notice = decodeCmdChatMessage(cmd.payload);
+            if (notice && callbacks_.onChatMessage) {
+                callbacks_.onChatMessage(notice->message);
             }
             break;
         }

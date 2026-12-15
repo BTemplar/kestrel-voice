@@ -2,8 +2,8 @@
 
 **English** | [Русский](README.ru.md)
 
-[![Version](https://img.shields.io/badge/version-1.2.0-blue.svg)](#)
-[![Protocol](https://img.shields.io/badge/protocol-KVP%20v1%20(UDP)-0ea5e9.svg)](docs/protocol.md)
+[![Version](https://img.shields.io/badge/version-1.3.1-blue.svg)](#)
+[![Protocol](https://img.shields.io/badge/protocol-KVP%20v1.1.0%20(UDP)-0ea5e9.svg)](docs/protocol.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 Low-latency gaming voice chat built on the custom **Kestrel Voice Protocol (KVP)** over a single UDP port — featuring a `Noise_IK`-style **1-RTT cryptographic handshake**, **zero-decrypt server media relay**, **client-side radio DSP effects**, and a dark-themed **Qt6 Widgets** desktop client with Russian & English localization.
@@ -12,12 +12,12 @@ Low-latency gaming voice chat built on the custom **Kestrel Voice Protocol (KVP)
 
 ## Key Features
 
-### Protocol & Security (`KVP v1`)
+### Protocol & Security (`KVP v1.1.0`)
 * **Single-port UDP transport** (default `42069/udp`), strict **1200-byte** max datagram MTU to prevent IP fragmentation, and **DSCP `0xB8` (`EF` — Expedited Forwarding)** QoS tagging.
 * **1-RTT cryptographic handshake:** server static X25519 keypair + client Ed25519 identity (32-byte seed) + ephemeral X25519 ECDH, BLAKE2b-256 key schedule, and **RFC 8439 IETF ChaCha20-Poly1305** AEAD encryption.
 * **Stateless anti-DDoS protection:** optional `CookieChallenge` (`0x03`) validation before session allocation.
 * **Zero-decrypt media relay:** the server inspects only unencrypted routing headers (`SessionID`, `VoiceSeq`, `Flags`) and forwards encrypted Opus frames with **0 heap allocations per packet** (`sync.Pool`).
-* **Seamless roaming & reliable control:** `RoamPing`/`RoamPong` address migration (`< 100 ms`) and reliable windowed `Control` ARQ channel (window size 32) with `ROOM_REKEY` epoch rotation on kick or room deletion.
+* **Seamless roaming, ARQ & room chat:** `RoamPing`/`RoamPong` address migration (`< 100 ms`), reliable windowed `Control` ARQ channel (window size 32) with `ROOM_REKEY` epoch rotation on kick/room deletion, and room-isolated text chat + structured system events (`CMD_CHAT_MESSAGE` `0x0D`) with token-bucket rate limiting.
 * **Optional header masking:** 2-byte header obfuscation (`enable_header_masking`) keyed by `KVP-HDR-MASK-v1`.
 
 ### Audio & DSP Pipeline
@@ -28,7 +28,7 @@ Low-latency gaming voice chat built on the custom **Kestrel Voice Protocol (KVP)
 
 ### Server & Desktop Client
 * **Go Server (`kvp-server`):** Go 1.26 (`CGO_ENABLED=0` static binary), pure-Go SQLite WAL storage (`modernc.org/sqlite`), `invite_only` / `password` / `open` auth modes, RBAC roles (`Admin`, `Moderator`, `Member`, `Guest`), permanent & temporary rooms, and nickname ownership (up to 5 claimed nicknames per Ed25519 key).
-* **Qt6 Desktop Client (`Kestrel Voice`):** decoupled C++20 `kvp_core` (zero Qt dependencies) + Qt6 Widgets dark UI, bilingual `EN`/`RU` localization, identity wizard & Recovery Key export/import, `kvp://` invite link parser, system tray (`minimizeToTrayOnClose`), speaking overlay, and global Push-to-Talk / Mute hotkeys (WinAPI / X11).
+* **Qt6 Desktop Client (`Kestrel Voice v1.3.1`):** decoupled C++20 `kvp_core` (zero Qt dependencies) + Qt6 Widgets dark UI, bilingual `EN`/`RU` localization, collapsible room text chat with localized system events, speaking & chat toast overlay, identity wizard & Recovery Key export/import, `kvp://` invite link parser, system tray (`minimizeToTrayOnClose`), and global Push-to-Talk / Mute hotkeys (WinAPI / X11).
 
 ---
 
@@ -44,7 +44,7 @@ Low-latency gaming voice chat built on the custom **Kestrel Voice Protocol (KVP)
 │   ├── src/input/           # Global hotkeys (WinAPI / X11)
 │   ├── src/mock/            # MockVoiceCoreEngine for UI-only builds (-DKVP_USE_MOCK_CORE=ON)
 │   ├── resources/           # Icons, tray assets, dark.qss, Win32 kvp.rc
-│   └── tests/core/          # Catch2 unit tests (crypto vectors, audio DSP, regression)
+│   └── tests/core/          # Catch2 unit tests (crypto vectors, audio DSP, chat, regression)
 ├── server/                  # Go server (module kvp-server)
 │   ├── cmd/server/          # CLI entrypoint & flags
 │   └── internal/            # proto, crypto, arq, media relay, rooms, SQLite store, DSCP

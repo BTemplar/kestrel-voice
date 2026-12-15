@@ -98,7 +98,7 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     QCoreApplication::setOrganizationName(QStringLiteral("KVP"));
     QCoreApplication::setApplicationName(QStringLiteral("KestrelVoice"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("1.2.0"));
+    QCoreApplication::setApplicationVersion(QString::fromLatin1(kvp::kClientVersion));
     QApplication::setApplicationDisplayName(QStringLiteral("Kestrel Voice"));
     app.setWindowIcon(kvp::ui::buildAppIcon());
     app.setQuitOnLastWindowClosed(false);

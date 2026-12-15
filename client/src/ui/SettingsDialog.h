@@ -194,6 +194,8 @@ private:
     QComboBox* overlayCornerCombo_ = nullptr;
     QSlider* overlayOpacitySlider_ = nullptr;
     QLabel* overlayOpacityLabel_ = nullptr;
+    QCheckBox* overlayShowChatCheck_ = nullptr;
+    QSpinBox* overlayChatDurationSpin_ = nullptr;
     QCheckBox* minimizeTrayCheck_ = nullptr;
     QCheckBox* autoStartCheck_ = nullptr;
     QSlider* opusBitrateSlider_ = nullptr;

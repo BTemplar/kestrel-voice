@@ -13,6 +13,7 @@
 #include <random>
 #include <sstream>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 
 namespace kvp {
@@ -26,6 +27,42 @@ constexpr uint64_t kMockAdminPermissions =
     Permission::KickBan |
     Permission::IssueInvite |
     Permission::ManageRooms;
+
+uint64_t currentUnixMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+}
+
+bool isWhitespaceAscii(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+
+bool isValidMockChatText(const std::string& text, bool& outIsEmptyOnly, std::string& outError) {
+    outIsEmptyOnly = true;
+    for (unsigned char c : text) {
+        if (!isWhitespaceAscii(c)) {
+            outIsEmptyOnly = false;
+            break;
+        }
+    }
+    if (outIsEmptyOnly) {
+        outError = "Chat message must not be empty";
+        return false;
+    }
+    if (text.size() > kMaxChatMessageBytes) {
+        outError = "Chat message exceeds 1024 UTF-8 bytes limit";
+        return false;
+    }
+    for (unsigned char c : text) {
+        if (c < 0x20 && c != '\n' && c != '\t') {
+            outError = "Chat message contains forbidden control characters";
+            return false;
+        }
+    }
+    return true;
+}
 
 std::string generateBase32RecoveryKey() {
     static constexpr char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -236,8 +273,10 @@ public:
             return;
         }
         std::optional<UserInfo> updatedSelf;
+        std::optional<ChatMessage> sysMsg;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
+            const std::string oldNick = identity_.nickname;
             identity_.nickname = nickname;
             saveIdentityToDiskLocked();
             if (connectionState_ == ConnectionState::Connected) {
@@ -248,10 +287,20 @@ public:
                         break;
                     }
                 }
+                if (!oldNick.empty() && oldNick != nickname) {
+                    SystemEventData evt;
+                    evt.eventType = SystemEventType::UserNickChanged;
+                    evt.actorNick = oldNick;
+                    evt.targetNick = nickname;
+                    sysMsg = makeSystemChatMessage(oldNick + " changed nickname to " + nickname, evt);
+                }
             }
         }
         if (updatedSelf.has_value()) {
             dispatchListener([&](IVoiceCoreListener& l) { l.onUserUpdated(*updatedSelf); });
+        }
+        if (sysMsg.has_value()) {
+            dispatchListener([&](IVoiceCoreListener& l) { l.onChatMessage(*sysMsg); });
         }
     }
 
@@ -381,6 +430,8 @@ public:
             connectionState_ = ConnectionState::Handshaking;
             pendingConnect_ = true;
             connectStartedAt_ = std::chrono::steady_clock::now();
+            chatTokens_ = 5.0;
+            chatLastRefill_ = connectStartedAt_;
         }
         dispatchListener([](IVoiceCoreListener& l) {
             l.onConnectionStateChanged(ConnectionState::Handshaking);
@@ -414,21 +465,44 @@ public:
 
     void joinRoom(uint32_t roomId) override {
         std::optional<UserInfo> updatedSelf;
+        std::optional<ChatMessage> sysMsg;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             if (connectionState_ != ConnectionState::Connected) {
                 return;
             }
-            const bool roomExists = std::any_of(rooms_.begin(), rooms_.end(),
-                                                [roomId](const RoomInfo& r) { return r.id == roomId; });
+            std::string targetRoomName;
+            bool roomExists = false;
+            for (const auto& r : rooms_) {
+                if (r.id == roomId) {
+                    roomExists = true;
+                    targetRoomName = r.name;
+                    break;
+                }
+            }
             if (!roomExists) {
                 return;
             }
             for (auto& u : users_) {
                 if (u.isSelf) {
                     if (u.roomId != roomId) {
+                        std::string fromRoomName;
+                        for (const auto& r : rooms_) {
+                            if (r.id == u.roomId) {
+                                fromRoomName = r.name;
+                                break;
+                            }
+                        }
                         u.roomId = roomId;
                         u.isPrioritySpeaker = false;
+                        SystemEventData evt;
+                        evt.eventType = SystemEventType::UserMovedRoom;
+                        evt.targetNick = u.nickname;
+                        evt.fromRoomName = fromRoomName;
+                        evt.toRoomName = targetRoomName;
+                        evt.flag = true;
+                        sysMsg = makeSystemChatMessage(
+                            u.nickname + " joined " + targetRoomName + " from " + fromRoomName, evt);
                     }
                     updatedSelf = u;
                     break;
@@ -437,6 +511,9 @@ public:
         }
         if (updatedSelf.has_value()) {
             dispatchListener([&](IVoiceCoreListener& l) { l.onUserUpdated(*updatedSelf); });
+        }
+        if (sysMsg.has_value()) {
+            dispatchListener([&](IVoiceCoreListener& l) { l.onChatMessage(*sysMsg); });
         }
     }
 
@@ -449,6 +526,7 @@ public:
         }
         std::vector<RoomInfo> roomsCopy;
         std::optional<UserInfo> updatedSelf;
+        std::optional<ChatMessage> sysMsg;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             if (connectionState_ != ConnectionState::Connected) {
@@ -491,10 +569,25 @@ public:
                     break;
                 }
             }
+            {
+                SystemEventData evt;
+                evt.eventType = SystemEventType::RoomCreated;
+                evt.roomName = room.name;
+                evt.actorNick = identity_.nickname.empty() ? "Operator" : identity_.nickname;
+                evt.flag = isPermanent;
+                sysMsg = makeSystemChatMessage(
+                    (isPermanent ? std::string("Created permanent room \"")
+                                 : std::string("Created temporary room \"")) +
+                        room.name + "\"",
+                    evt);
+            }
         }
         dispatchListener([&](IVoiceCoreListener& l) { l.onRoomListUpdated(roomsCopy); });
         if (updatedSelf.has_value()) {
             dispatchListener([&](IVoiceCoreListener& l) { l.onUserUpdated(*updatedSelf); });
+        }
+        if (sysMsg.has_value()) {
+            dispatchListener([&](IVoiceCoreListener& l) { l.onChatMessage(*sysMsg); });
         }
     }
 
@@ -511,6 +604,7 @@ public:
 
         std::vector<RoomInfo> roomsCopy;
         std::vector<UserInfo> movedUsers;
+        std::optional<ChatMessage> sysMsg;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             if (connectionState_ != ConnectionState::Connected) {
@@ -527,6 +621,14 @@ public:
                 dispatchErrorAsync(ErrorCode::PermissionDenied,
                                    "Требуется право Permission::ManageRooms для удаления комнаты.");
                 return;
+            }
+
+            std::string deletedName;
+            for (const auto& r : rooms_) {
+                if (r.id == roomId) {
+                    deletedName = r.name;
+                    break;
+                }
             }
 
             const size_t beforeSize = rooms_.size();
@@ -552,12 +654,74 @@ public:
                 }
             }
             roomsCopy = rooms_;
+            {
+                SystemEventData evt;
+                evt.eventType = SystemEventType::RoomDeleted;
+                evt.roomName = deletedName;
+                evt.actorNick = identity_.nickname.empty() ? "Operator" : identity_.nickname;
+                evt.flag = true;
+                sysMsg = makeSystemChatMessage("Room \"" + deletedName + "\" deleted", evt);
+            }
         }
 
         dispatchListener([&](IVoiceCoreListener& l) { l.onRoomListUpdated(roomsCopy); });
         for (const auto& u : movedUsers) {
             dispatchListener([&u](IVoiceCoreListener& l) { l.onUserUpdated(u); });
         }
+        if (sysMsg.has_value()) {
+            dispatchListener([&](IVoiceCoreListener& l) { l.onChatMessage(*sysMsg); });
+        }
+    }
+
+    void sendChatMessage(const std::string& text) override {
+        bool isEmptyOnly = false;
+        std::string errReason;
+        if (!isValidMockChatText(text, isEmptyOnly, errReason)) {
+            if (!isEmptyOnly) {
+                dispatchErrorAsync(ErrorCode::InternalError, errReason);
+            }
+            return;
+        }
+
+        ChatMessage msg;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            if (connectionState_ != ConnectionState::Connected &&
+                connectionState_ != ConnectionState::Roaming) {
+                return;
+            }
+
+            // Token-bucket rate limit: 5 burst, 1 msg / 1000 ms
+            const auto now = std::chrono::steady_clock::now();
+            const double elapsedSec =
+                std::chrono::duration<double>(now - chatLastRefill_).count();
+            chatLastRefill_ = now;
+            if (elapsedSec > 0.0) {
+                chatTokens_ = std::min(5.0, chatTokens_ + elapsedSec);
+            }
+            if (chatTokens_ < 1.0) {
+                dispatchErrorAsync(ErrorCode::InternalError, "chat rate limit exceeded");
+                return;
+            }
+            chatTokens_ -= 1.0;
+
+            msg.senderId = selfUserId_;
+            msg.senderNick = identity_.nickname.empty() ? "Operator" : identity_.nickname;
+            for (const auto& u : users_) {
+                if (u.isSelf) {
+                    msg.senderId = u.id;
+                    msg.senderNick = u.nickname;
+                    break;
+                }
+            }
+            msg.text = text;
+            msg.timestampMs = currentUnixMs();
+            msg.isSystem = false;
+        }
+
+        dispatchListener([&msg](IVoiceCoreListener& l) {
+            l.onChatMessage(msg);
+        });
     }
 
     void setSelfMuted(bool muted) override {
@@ -727,11 +891,11 @@ public:
     }
 
     void kickUser(uint32_t userId, const std::string& /*reason*/) override {
-        removeUserById(userId);
+        removeUserById(userId, SystemEventType::UserKicked);
     }
 
     void banUser(uint32_t userId, const std::string& /*reason*/) override {
-        removeUserById(userId);
+        removeUserById(userId, SystemEventType::UserBanned);
     }
 
     void setUserServerMute(uint32_t userId, bool muted) override {
@@ -756,6 +920,7 @@ public:
 
     void setUserPrioritySpeaker(uint32_t userId, bool enabled) override {
         std::optional<UserInfo> updated;
+        std::optional<ChatMessage> sysMsg;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             if (connectionState_ != ConnectionState::Connected) {
@@ -784,6 +949,14 @@ public:
                     }
                     u.isPrioritySpeaker = enabled;
                     updated = u;
+                    SystemEventData evt;
+                    evt.eventType = SystemEventType::PrioritySpeakerChanged;
+                    evt.targetNick = u.nickname;
+                    evt.actorNick = identity_.nickname.empty() ? "Operator" : identity_.nickname;
+                    evt.flag = enabled;
+                    sysMsg = makeSystemChatMessage(
+                        u.nickname + (enabled ? " is now Priority Speaker" : " is no longer Priority Speaker"),
+                        evt);
                     break;
                 }
             }
@@ -791,22 +964,48 @@ public:
         if (updated.has_value()) {
             dispatchListener([&](IVoiceCoreListener& l) { l.onUserUpdated(*updated); });
         }
+        if (sysMsg.has_value()) {
+            dispatchListener([&](IVoiceCoreListener& l) { l.onChatMessage(*sysMsg); });
+        }
     }
 
     void moveUserToRoom(uint32_t userId, uint32_t targetRoomId) override {
         std::optional<UserInfo> updated;
+        std::optional<ChatMessage> sysMsg;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            const bool roomExists = std::any_of(rooms_.begin(), rooms_.end(),
-                                                [targetRoomId](const RoomInfo& r) { return r.id == targetRoomId; });
+            std::string targetName;
+            bool roomExists = false;
+            for (const auto& r : rooms_) {
+                if (r.id == targetRoomId) {
+                    roomExists = true;
+                    targetName = r.name;
+                    break;
+                }
+            }
             if (!roomExists) {
                 return;
             }
             for (auto& u : users_) {
                 if (u.id == userId) {
                     if (u.roomId != targetRoomId) {
+                        std::string fromName;
+                        for (const auto& r : rooms_) {
+                            if (r.id == u.roomId) {
+                                fromName = r.name;
+                                break;
+                            }
+                        }
                         u.roomId = targetRoomId;
                         u.isPrioritySpeaker = false;
+                        SystemEventData evt;
+                        evt.eventType = SystemEventType::UserMovedRoom;
+                        evt.actorNick = identity_.nickname.empty() ? "Operator" : identity_.nickname;
+                        evt.targetNick = u.nickname;
+                        evt.fromRoomName = fromName;
+                        evt.toRoomName = targetName;
+                        evt.flag = true;
+                        sysMsg = makeSystemChatMessage(u.nickname + " moved to " + targetName, evt);
                     }
                     updated = u;
                     break;
@@ -815,6 +1014,9 @@ public:
         }
         if (updated.has_value()) {
             dispatchListener([&](IVoiceCoreListener& l) { l.onUserUpdated(*updated); });
+        }
+        if (sysMsg.has_value()) {
+            dispatchListener([&](IVoiceCoreListener& l) { l.onChatMessage(*sysMsg); });
         }
     }
 
@@ -894,6 +1096,17 @@ public:
     }
 
 private:
+    static ChatMessage makeSystemChatMessage(std::string text, SystemEventData sysEvt = {}) {
+        ChatMessage m;
+        m.senderId = 0;
+        m.senderNick.clear();
+        m.text = std::move(text);
+        m.timestampMs = currentUnixMs();
+        m.isSystem = true;
+        m.systemEvent = std::move(sysEvt);
+        return m;
+    }
+
     static bool parsePort(const std::string& portStr, uint16_t& outPort) {
         if (portStr.empty()) {
             return false;
@@ -955,19 +1168,52 @@ private:
         }
     }
 
-    void removeUserById(uint32_t userId) {
+    void removeUserById(uint32_t userId, SystemEventType reasonType = SystemEventType::UserLeft) {
         bool removed = false;
+        std::optional<ChatMessage> sysMsg;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
+            std::string removedNick;
+            std::string roomName;
+            for (const auto& u : users_) {
+                if (u.id == userId && !u.isSelf) {
+                    removedNick = u.nickname;
+                    for (const auto& r : rooms_) {
+                        if (r.id == u.roomId) {
+                            roomName = r.name;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
             auto it = std::remove_if(users_.begin(), users_.end(),
                                      [userId](const UserInfo& u) { return u.id == userId && !u.isSelf; });
             if (it != users_.end()) {
                 users_.erase(it, users_.end());
                 removed = true;
+                SystemEventData evt;
+                evt.eventType = reasonType;
+                evt.targetNick = removedNick;
+                evt.roomName = roomName;
+                std::string fallback;
+                if (reasonType == SystemEventType::UserKicked) {
+                    evt.actorNick = identity_.nickname.empty() ? "Operator" : identity_.nickname;
+                    fallback = removedNick + " was kicked from " + roomName + " by " + evt.actorNick;
+                } else if (reasonType == SystemEventType::UserBanned) {
+                    evt.actorNick = identity_.nickname.empty() ? "Operator" : identity_.nickname;
+                    fallback = removedNick + " was banned from " + roomName + " by " + evt.actorNick;
+                } else {
+                    fallback = removedNick + " left " + roomName;
+                }
+                sysMsg = makeSystemChatMessage(std::move(fallback), evt);
             }
         }
         if (removed) {
             dispatchListener([userId](IVoiceCoreListener& l) { l.onUserLeft(userId); });
+            if (sysMsg.has_value()) {
+                dispatchListener([&](IVoiceCoreListener& l) { l.onChatMessage(*sysMsg); });
+            }
         }
     }
 
@@ -1082,13 +1328,28 @@ private:
                 const uint64_t selfPerms = kMockAdminPermissions;
                 const auto roomsCopy = rooms_;
                 const auto usersCopy = users_;
+                const std::string selfNick = identity_.nickname.empty() ? "Operator" : identity_.nickname;
+                SystemEventData joinEvt;
+                joinEvt.eventType = SystemEventType::UserJoined;
+                joinEvt.targetNick = selfNick;
+                joinEvt.roomName = "Alpha Squad [Тактика]";
+                const ChatMessage sysJoin = makeSystemChatMessage(
+                    selfNick + " joined Alpha Squad [Тактика]", joinEvt);
+                ChatMessage sampleMsg;
+                sampleMsg.senderId = 101;
+                sampleMsg.senderNick = "Ghost_Leader";
+                sampleMsg.text = "Канал связи готов, приём.";
+                sampleMsg.timestampMs = currentUnixMs();
+                sampleMsg.isSystem = false;
                 lock.unlock();
 
-                dispatchListener([selfId, selfPerms, &roomsCopy, &usersCopy](IVoiceCoreListener& l) {
+                dispatchListener([selfId, selfPerms, &roomsCopy, &usersCopy, &sysJoin, &sampleMsg](IVoiceCoreListener& l) {
                     l.onConnectionStateChanged(ConnectionState::Connected);
                     l.onServerWelcome(selfId, selfPerms);
                     l.onRoomListUpdated(roomsCopy);
                     l.onUserListUpdated(usersCopy);
+                    l.onChatMessage(sysJoin);
+                    l.onChatMessage(sampleMsg);
                 });
 
                 lock.lock();
@@ -1230,6 +1491,8 @@ private:
     ConnectionState connectionState_ = ConnectionState::Disconnected;
     bool pendingConnect_ = false;
     std::chrono::steady_clock::time_point connectStartedAt_{};
+    double chatTokens_ = 5.0;
+    std::chrono::steady_clock::time_point chatLastRefill_{};
 
     uint32_t selfUserId_ = 100;
     uint32_t nextRoomId_ = 5;

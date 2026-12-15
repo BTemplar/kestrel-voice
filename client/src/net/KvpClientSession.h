@@ -33,6 +33,7 @@ struct SessionCallbacks {
     std::function<void(uint32_t userId, uint32_t roomId)> onUserMovedRoom;
     std::function<void(const RoomInfo&)> onRoomCreated;
     std::function<void(uint32_t roomId)> onRoomDeleted;
+    std::function<void(const ChatMessage&)> onChatMessage;
     std::function<void(const std::string& inviteUrl)> onInviteCreated;
     std::function<void(const NetworkTelemetry&)> onTelemetry;
     std::function<void(uint32_t senderUserId,
@@ -64,6 +65,7 @@ public:
     void sendControlCommand(CmdType type, std::vector<uint8_t> payload);
     void createRoom(const std::string& name, uint32_t parentId, uint32_t maxUsers, bool isPermanent);
     void deleteRoom(uint32_t roomId);
+    void sendChatMessage(const std::string& text);
     void setUserPrioritySpeaker(uint32_t userId, bool enabled);
     void requestNicknameChange(std::string_view nickname, uint8_t currentStateFlags);
 

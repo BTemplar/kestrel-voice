@@ -32,9 +32,11 @@ type RekeyNotice struct {
 
 type JoinResult struct {
 	OldRoomID      uint32
+	OldRoomName    string
 	OldRoomDeleted bool
 	OldRoomRekey   *RekeyNotice
 	NewRoomID      uint32
+	NewRoomName    string
 	NewKeyEpoch    uint32
 	NewRoomKey     [32]byte
 	Changed        bool
@@ -42,13 +44,16 @@ type JoinResult struct {
 
 type LeaveResult struct {
 	RoomID      uint32
+	RoomName    string
 	RoomDeleted bool
 	Rekey       *RekeyNotice
 }
 
 type DeleteResult struct {
 	DeletedRoomID   uint32
+	DeletedRoomName string
 	DefaultRoomID   uint32
+	DefaultRoomName string
 	DefaultKeyEpoch uint32
 	DefaultRoomKey  [32]byte
 	MovedUserIDs    []uint32
@@ -176,7 +181,9 @@ func (m *Manager) JoinRoom(userID uint32, targetRoomID uint32, rolePriority int3
 	if hasOld && oldRoomID == targetRoomID {
 		return &JoinResult{
 			OldRoomID:   oldRoomID,
+			OldRoomName: target.record.Name,
 			NewRoomID:   targetRoomID,
+			NewRoomName: target.record.Name,
 			NewKeyEpoch: target.keyEpoch,
 			NewRoomKey:  target.roomKey,
 			Changed:     false,
@@ -195,6 +202,7 @@ func (m *Manager) JoinRoom(userID uint32, targetRoomID uint32, rolePriority int3
 	res := &JoinResult{
 		OldRoomID:   oldRoomID,
 		NewRoomID:   targetRoomID,
+		NewRoomName: target.record.Name,
 		NewKeyEpoch: target.keyEpoch,
 		NewRoomKey:  target.roomKey,
 		Changed:     true,
@@ -202,6 +210,7 @@ func (m *Manager) JoinRoom(userID uint32, targetRoomID uint32, rolePriority int3
 
 	if hasOld {
 		if oldRoom, ok := m.rooms[oldRoomID]; ok {
+			res.OldRoomName = oldRoom.record.Name
 			delete(oldRoom.members, userID)
 			if len(oldRoom.members) == 0 && !oldRoom.record.IsPermanent {
 				if m.store != nil {
@@ -242,7 +251,7 @@ func (m *Manager) RemoveUser(userID uint32) (*LeaveResult, error) {
 	}
 	delete(rs.members, userID)
 
-	res := &LeaveResult{RoomID: roomID}
+	res := &LeaveResult{RoomID: roomID, RoomName: rs.record.Name}
 	if len(rs.members) == 0 && !rs.record.IsPermanent {
 		if m.store != nil {
 			_ = m.store.DeleteRoom(roomID)
@@ -399,11 +408,14 @@ func (m *Manager) DeleteRoom(actorPerms uint64, roomID uint32) (*DeleteResult, e
 		lobby.members[uid] = struct{}{}
 		m.userRoom[uid] = DefaultRoomID
 	}
+	deletedName := rs.record.Name
 	delete(m.rooms, roomID)
 
 	return &DeleteResult{
 		DeletedRoomID:   roomID,
+		DeletedRoomName: deletedName,
 		DefaultRoomID:   DefaultRoomID,
+		DefaultRoomName: lobby.record.Name,
 		DefaultKeyEpoch: lobby.keyEpoch,
 		DefaultRoomKey:  lobby.roomKey,
 		MovedUserIDs:    moved,

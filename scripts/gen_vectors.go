@@ -20,7 +20,7 @@ import (
 )
 
 // Kestrel Voice Protocol (KVP) deterministic test vector generator.
-// Domain labels ("KVP-*-v1") and invite URL scheme ("kvp://") follow docs/protocol.md [CR-004].
+// Domain labels ("KVP-*-v1") and invite URL scheme ("kvp://") follow docs/protocol.md [CR-004], [CR-005], [CR-006].
 
 const (
 	pktClientHello     byte = 0x01
@@ -31,13 +31,19 @@ const (
 	pktRoamPong        byte = 0x12
 	pktVoice           byte = 0x20
 
-	cmdRoomJoin   byte = 0x03
-	cmdRoomCreate byte = 0x04
-	cmdRoomRekey  byte = 0x05
-	cmdUserState  byte = 0x06
-	cmdModAction  byte = 0x08
-	cmdError      byte = 0x0A
-	cmdRoomDelete byte = 0x0C
+	cmdRoomJoin    byte = 0x03
+	cmdRoomCreate  byte = 0x04
+	cmdRoomRekey   byte = 0x05
+	cmdUserState   byte = 0x06
+	cmdModAction   byte = 0x08
+	cmdError       byte = 0x0A
+	cmdRoomDelete  byte = 0x0C
+	cmdChatMessage byte = 0x0D
+
+	chatFlagSystem        byte = 0x01
+	chatFlagHasSystemData byte = 0x02
+
+	sysEvtUserMovedRoom byte = 3
 )
 
 type KeysVector struct {
@@ -169,29 +175,35 @@ type VoiceVector struct {
 }
 
 type TestVectors struct {
-	ProtocolVersion               int                     `json:"protocol_version"`
-	ProtocolName                  string                  `json:"protocol_name"`
-	Notes                         string                  `json:"notes"`
-	Keys                          KeysVector              `json:"keys"`
-	InviteAndRecovery             InviteAndRecoveryVector `json:"invite_and_recovery"`
-	KDF                           KDFVector               `json:"kdf"`
-	ClientHelloInitial            ClientHelloVector       `json:"client_hello_initial"`
-	CookieChallenge               CookieChallengeVector   `json:"cookie_challenge"`
-	ClientHelloCookie             ClientHelloVector       `json:"client_hello_with_cookie"`
-	ServerHello                   ServerHelloVector       `json:"server_hello"`
-	ControlC2S                    ControlVector           `json:"control_c2s"`
-	ControlS2C                    ControlVector           `json:"control_s2c"`
-	ControlRoomCreateC2S          ControlVector           `json:"control_room_create_c2s"`
-	ControlRoomDeleteC2S          ControlVector           `json:"control_room_delete_c2s"`
-	ControlRoomDeleteS2C          ControlVector           `json:"control_room_delete_s2c"`
-	ControlModPrioritySpeakerC2S  ControlVector           `json:"control_mod_priority_speaker_c2s"`
-	ControlUserStatePriorityS2C   ControlVector           `json:"control_user_state_priority_s2c"`
-	ControlUserNicknameC2S        ControlVector           `json:"control_user_nickname_c2s"`
-	ControlErrorNicknameTakenS2C  ControlVector           `json:"control_error_nickname_taken_s2c"`
-	RoamPing                      RoamVector              `json:"roam_ping"`
-	RoamPong                      RoamVector              `json:"roam_pong"`
-	VoiceSingle                   VoiceVector             `json:"voice_single"`
-	VoicePiggybackDTX             VoiceVector             `json:"voice_piggyback_dtx"`
+	ProtocolVersion                int                     `json:"protocol_version"`
+	ProtocolName                   string                  `json:"protocol_name"`
+	ProtocolSemver                 string                  `json:"protocol_semver"`
+	ClientVersion                  string                  `json:"client_version"`
+	Notes                          string                  `json:"notes"`
+	Keys                           KeysVector              `json:"keys"`
+	InviteAndRecovery              InviteAndRecoveryVector `json:"invite_and_recovery"`
+	KDF                            KDFVector               `json:"kdf"`
+	ClientHelloInitial             ClientHelloVector       `json:"client_hello_initial"`
+	CookieChallenge                CookieChallengeVector   `json:"cookie_challenge"`
+	ClientHelloCookie              ClientHelloVector       `json:"client_hello_with_cookie"`
+	ServerHello                    ServerHelloVector       `json:"server_hello"`
+	ControlC2S                     ControlVector           `json:"control_c2s"`
+	ControlS2C                     ControlVector           `json:"control_s2c"`
+	ControlRoomCreateC2S           ControlVector           `json:"control_room_create_c2s"`
+	ControlRoomDeleteC2S           ControlVector           `json:"control_room_delete_c2s"`
+	ControlRoomDeleteS2C           ControlVector           `json:"control_room_delete_s2c"`
+	ControlModPrioritySpeakerC2S   ControlVector           `json:"control_mod_priority_speaker_c2s"`
+	ControlUserStatePriorityS2C    ControlVector           `json:"control_user_state_priority_s2c"`
+	ControlUserNicknameC2S         ControlVector           `json:"control_user_nickname_c2s"`
+	ControlErrorNicknameTakenS2C   ControlVector           `json:"control_error_nickname_taken_s2c"`
+	ControlChatMessageC2S          ControlVector           `json:"control_chat_message_c2s"`
+	ControlChatMessageS2C          ControlVector           `json:"control_chat_message_s2c"`
+	ControlChatSystemEventS2C      ControlVector           `json:"control_chat_system_event_s2c"`
+	ControlChatSystemStructuredS2C ControlVector           `json:"control_chat_system_structured_s2c"`
+	RoamPing                       RoamVector              `json:"roam_ping"`
+	RoamPong                       RoamVector              `json:"roam_pong"`
+	VoiceSingle                    VoiceVector             `json:"voice_single"`
+	VoicePiggybackDTX              VoiceVector             `json:"voice_piggyback_dtx"`
 }
 
 func mustHex(s string) []byte {
@@ -257,6 +269,11 @@ func encodeRecoveryKey(seed []byte) string {
 		parts = append(parts, raw[i:i+4])
 	}
 	return strings.Join(parts, "-")
+}
+
+func writeLen8String(buf *bytes.Buffer, s string) {
+	buf.WriteByte(byte(len(s)))
+	buf.WriteString(s)
 }
 
 func buildClientHello(
@@ -538,6 +555,55 @@ func main() {
 	errNickTakenPayload.WriteString(nickErrDetails)
 	ctrlErrNickTakenS2C := buildControl(0x02, "s2c", kS2C, 6, 5, 0x00000000, 6, cmdError, errNickTakenPayload.Bytes())
 
+	// [CR-005] CMD_CHAT_MESSAGE (0x0D): C->S message, S->C user broadcast, S->C fallback-only system room event
+	const chatText = "Привет, Alpha squad!"
+	var chatC2SPayload bytes.Buffer
+	_ = binary.Write(&chatC2SPayload, binary.BigEndian, uint16(len(chatText)))
+	chatC2SPayload.WriteString(chatText)
+	ctrlChatC2S := buildControl(0x01, "c2s", kC2S, 7, 6, 0x00000000, 6, cmdChatMessage, chatC2SPayload.Bytes())
+
+	const chatNick = "AlphaWolf"
+	var chatS2CPayload bytes.Buffer
+	chatS2CPayload.WriteByte(0x00)                                        // Flags = 0x00 (IsSystem = false)
+	_ = binary.Write(&chatS2CPayload, binary.BigEndian, uint32(1))        // RoomID
+	_ = binary.Write(&chatS2CPayload, binary.BigEndian, uint32(1001))     // SenderUserID
+	_ = binary.Write(&chatS2CPayload, binary.BigEndian, uint64(1795866515500)) // TimestampMs
+	chatS2CPayload.WriteByte(byte(len(chatNick)))                         // NickLen
+	chatS2CPayload.WriteString(chatNick)                                  // NickUTF8
+	_ = binary.Write(&chatS2CPayload, binary.BigEndian, uint16(len(chatText)))
+	chatS2CPayload.WriteString(chatText)
+	ctrlChatS2C := buildControl(0x02, "s2c", kS2C, 7, 6, 0x00000000, 7, cmdChatMessage, chatS2CPayload.Bytes())
+
+	const sysText = "AlphaWolf joined Lobby"
+	var chatSysS2CPayload bytes.Buffer
+	chatSysS2CPayload.WriteByte(chatFlagSystem)                              // Flags = 0x01 (IsSystem = true, HasSystemData = false)
+	_ = binary.Write(&chatSysS2CPayload, binary.BigEndian, uint32(1))        // RoomID
+	_ = binary.Write(&chatSysS2CPayload, binary.BigEndian, uint32(0))        // SenderUserID = 0
+	_ = binary.Write(&chatSysS2CPayload, binary.BigEndian, uint64(1795866515600)) // TimestampMs
+	chatSysS2CPayload.WriteByte(0)                                           // NickLen = 0
+	_ = binary.Write(&chatSysS2CPayload, binary.BigEndian, uint16(len(sysText)))
+	chatSysS2CPayload.WriteString(sysText)
+	ctrlChatSysS2C := buildControl(0x02, "s2c", kS2C, 8, 6, 0x00000000, 8, cmdChatMessage, chatSysS2CPayload.Bytes())
+
+	// [CR-006] CMD_CHAT_MESSAGE (0x0D) with Flags = 0x03 (IsSystem | HasSystemData) and SystemEventBlock
+	const sysStructText = "AlphaWolf joined Command from Lobby"
+	var chatSysStructPayload bytes.Buffer
+	chatSysStructPayload.WriteByte(chatFlagSystem | chatFlagHasSystemData)          // Flags = 0x03
+	_ = binary.Write(&chatSysStructPayload, binary.BigEndian, uint32(2))        // RoomID = 2 (Command)
+	_ = binary.Write(&chatSysStructPayload, binary.BigEndian, uint32(0))        // SenderUserID = 0
+	_ = binary.Write(&chatSysStructPayload, binary.BigEndian, uint64(1795866515700)) // TimestampMs
+	chatSysStructPayload.WriteByte(0)                                           // NickLen = 0
+	_ = binary.Write(&chatSysStructPayload, binary.BigEndian, uint16(len(sysStructText)))
+	chatSysStructPayload.WriteString(sysStructText)
+	chatSysStructPayload.WriteByte(sysEvtUserMovedRoom) // EventType = 3 (UserMovedRoom)
+	chatSysStructPayload.WriteByte(1)                   // EventFlag = 1 (true = arrival in target room)
+	writeLen8String(&chatSysStructPayload, "Commander") // ActorNick
+	writeLen8String(&chatSysStructPayload, "AlphaWolf") // TargetNick
+	writeLen8String(&chatSysStructPayload, "")          // RoomName
+	writeLen8String(&chatSysStructPayload, "Lobby")     // FromRoomName
+	writeLen8String(&chatSysStructPayload, "Command")   // ToRoomName
+	ctrlChatSysStructS2C := buildControl(0x02, "s2c", kS2C, 9, 6, 0x00000000, 9, cmdChatMessage, chatSysStructPayload.Bytes())
+
 	buildRoam := func(pktType, dir byte, key []byte, wireSeq, sendTimeUs, token uint64) RoamVector {
 		aad := make([]byte, 14)
 		aad[0] = pktType
@@ -649,7 +715,9 @@ func main() {
 	vectors := TestVectors{
 		ProtocolVersion: 1,
 		ProtocolName:    "Kestrel Voice Protocol",
-		Notes:           "Canonical Kestrel Voice Protocol (KVP) reference test vectors (Wave 1 + CR-002 + CR-003 + CR-004; KVP-*-v1 domain labels, kvp:// scheme) generated by scripts/gen_vectors.go",
+		ProtocolSemver:  "1.1.0",
+		ClientVersion:   "1.3.1",
+		Notes:           "Canonical Kestrel Voice Protocol (KVP) v1.1.0 reference test vectors (Wave 1 + CR-002..CR-006; client_version 1.3.1, KVP-*-v1, kvp://, CMD_CHAT_MESSAGE + SystemEventBlock) generated by scripts/gen_vectors.go",
 		Keys: KeysVector{
 			ClientEd25519SeedHex:         hex.EncodeToString(cSeed),
 			ClientEd25519PubHex:          hex.EncodeToString(cSignPub),
@@ -708,19 +776,23 @@ func main() {
 			PacketHex:       hex.EncodeToString(shPkt),
 			MaskedPacketHex: hex.EncodeToString(shMasked),
 		},
-		ControlC2S:                   ctrlC2S,
-		ControlS2C:                   ctrlS2C,
-		ControlRoomCreateC2S:         ctrlRoomCreateC2S,
-		ControlRoomDeleteC2S:         ctrlRoomDeleteC2S,
-		ControlRoomDeleteS2C:         ctrlRoomDeleteS2C,
-		ControlModPrioritySpeakerC2S: ctrlModPriorityC2S,
-		ControlUserStatePriorityS2C:  ctrlUserStatePrioS2C,
-		ControlUserNicknameC2S:       ctrlUserNickC2S,
-		ControlErrorNicknameTakenS2C: ctrlErrNickTakenS2C,
-		RoamPing:                     roamPing,
-		RoamPong:                     roamPong,
-		VoiceSingle:                  voiceSingle,
-		VoicePiggybackDTX:            voicePiggy,
+		ControlC2S:                     ctrlC2S,
+		ControlS2C:                     ctrlS2C,
+		ControlRoomCreateC2S:           ctrlRoomCreateC2S,
+		ControlRoomDeleteC2S:           ctrlRoomDeleteC2S,
+		ControlRoomDeleteS2C:           ctrlRoomDeleteS2C,
+		ControlModPrioritySpeakerC2S:   ctrlModPriorityC2S,
+		ControlUserStatePriorityS2C:    ctrlUserStatePrioS2C,
+		ControlUserNicknameC2S:         ctrlUserNickC2S,
+		ControlErrorNicknameTakenS2C:   ctrlErrNickTakenS2C,
+		ControlChatMessageC2S:          ctrlChatC2S,
+		ControlChatMessageS2C:          ctrlChatS2C,
+		ControlChatSystemEventS2C:      ctrlChatSysS2C,
+		ControlChatSystemStructuredS2C: ctrlChatSysStructS2C,
+		RoamPing:                       roamPing,
+		RoamPong:                       roamPong,
+		VoiceSingle:                    voiceSingle,
+		VoicePiggybackDTX:              voicePiggy,
 	}
 
 	outPath := filepath.Join("tests", "vectors.json")

@@ -10,6 +10,7 @@
 #include <QSystemTrayIcon>
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -17,11 +18,14 @@
 class QAction;
 class QCloseEvent;
 class QComboBox;
+class QFrame;
 class QLabel;
 class QLineEdit;
 class QMenu;
 class QPushButton;
 class QShowEvent;
+class QSplitter;
+class QTextBrowser;
 
 namespace kvp::ui {
 
@@ -53,6 +57,10 @@ private slots:
     void onDeafenToggled(bool checked);
     void onOutgoingRadioChanged(int index);
     void onOverlayToggled(bool checked);
+    void onChatPanelToggled(bool checked);
+    void onClearChatClicked();
+    void onSendChatClicked();
+    void onChatInputTextChanged(const QString& text);
     void onOpenSettingsClicked();
     void onOpenAboutClicked();
 
@@ -65,6 +73,7 @@ private slots:
     void onUserLeft(quint32 userId);
     void onUserUpdated(kvp::UserInfo user);
     void onUserSpeakingChanged(quint32 userId, bool isSpeaking, kvp::RadioPreset preset);
+    void onChatMessageReceived(kvp::ChatMessage msg);
     void onInputLevelMeter(float rmsDb, bool vadTriggered);
     void onTelemetryUpdated(kvp::NetworkTelemetry telemetry);
     void onInviteCreated(QString fullInviteUrl);
@@ -76,11 +85,35 @@ private slots:
     void onQuitRequested();
 
 private:
+    static constexpr size_t kMaxChatHistory = 500;
+
     enum class StatusBarState {
         StartupPrompt,
         Ready,
         Connected,
         Disconnected
+    };
+
+    struct ChatEntry {
+        enum class Kind : uint8_t {
+            UserMessage = 0,
+            SystemEvent = 1,
+            LocalNotice = 2,
+            DividerRoomJoined = 3,
+            DividerRoomSwitched = 4,
+            DividerDisconnected = 5,
+            DividerReconnecting = 6,
+            DividerRoaming = 7
+        };
+
+        Kind kind = Kind::UserMessage;
+        uint32_t senderId = 0;
+        QString senderNick;
+        QString text;
+        QString auxText;
+        kvp::SystemEventData systemEvent;
+        uint64_t timestampMs = 0;
+        bool isSelf = false;
     };
 
     void setupUi();
@@ -99,6 +132,15 @@ private:
     void syncHotkeysFromPrefs();
     void connectToBookmark(const ServerBookmark& bm);
 
+    QString resolveRoomName(uint32_t roomId) const;
+    void handleSelfRoomTransition(uint32_t newRoomId);
+    void updateChatPanelHeader();
+    void updateChatInputAvailability();
+    void updateChatByteCounter();
+    void appendChatEntry(const ChatEntry& entry, bool forceScrollToBottom = false);
+    void insertChatEntryIntoDocument(const ChatEntry& entry, bool isFirstBlock);
+    void rebuildChatView();
+
     std::unique_ptr<kvp::IVoiceCoreEngine> engine_;
     QString configDir_;
     AppSettingsStore settingsStore_;
@@ -116,8 +158,17 @@ private:
     QPushButton* connectBtn_ = nullptr;
     QLabel* statusBadge_ = nullptr;
 
-    // Center
+    // Center (Rooms + Chat)
+    QSplitter* centerSplitter_ = nullptr;
     RoomTreeWidget* roomTree_ = nullptr;
+    QFrame* chatPanel_ = nullptr;
+    QLabel* chatTitleLabel_ = nullptr;
+    QPushButton* chatClearBtn_ = nullptr;
+    QPushButton* chatHideBtn_ = nullptr;
+    QTextBrowser* chatView_ = nullptr;
+    QLabel* chatByteLabel_ = nullptr;
+    QLineEdit* chatInput_ = nullptr;
+    QPushButton* chatSendBtn_ = nullptr;
 
     // Bottom dock
     QLabel* nickLabel_ = nullptr;
@@ -131,6 +182,7 @@ private:
     QLabel* lossLabel_ = nullptr;
     QLabel* antiLossBadge_ = nullptr;
     QLabel* bitrateLabel_ = nullptr;
+    QPushButton* chatToggleBtn_ = nullptr;
     QPushButton* overlayBtn_ = nullptr;
     QPushButton* settingsBtn_ = nullptr;
     QPushButton* aboutBtn_ = nullptr;
@@ -150,13 +202,18 @@ private:
     kvp::ActivationMode activationMode_ = kvp::ActivationMode::VoiceActivity;
     StatusBarState lastStatusBarState_ = StatusBarState::StartupPrompt;
     uint32_t selfUserId_ = 0;
+    uint32_t currentRoomId_ = 0;
+    QString currentRoomName_;
+    bool wasConnectedInSession_ = false;
     bool selfMuted_ = false;
     bool deafened_ = false;
     bool pttHold_ = false;
     bool whisperHold_ = false;
     bool selfSpeaking_ = false;
     bool vadTriggered_ = false;
+    bool chatAutoScrollPending_ = false;
     int lastTxBadgeVisualState_ = -1;
+    std::deque<ChatEntry> chatHistory_;
     std::optional<kvp::AntiLossLevel> lastAntiLossLevel_;
     std::optional<kvp::NetworkTelemetry> pendingTelemetry_;
     std::optional<kvp::NetworkTelemetry> lastTelemetry_;

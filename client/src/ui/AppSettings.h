@@ -41,8 +41,11 @@ struct UiPreferences {
     bool overlayEnabled = true;
     OverlayCorner overlayCorner = OverlayCorner::TopLeft;
     int overlayOpacityPercent = 85;
+    bool overlayShowChatMessages = true;
+    int overlayChatDurationSec = 3;
     bool minimizeToTrayOnClose = true;
     bool autoStartWithOs = false;
+    bool chatPanelVisible = true;
     uint32_t whisperTargetRoomId = 0;
 
     kvp::input::HotkeyBinding pttHotkey{86, false, false, false};       // 'V'

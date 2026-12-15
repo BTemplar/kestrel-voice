@@ -14,6 +14,11 @@ namespace kvp::net {
 
 constexpr uint8_t kProtoVersion = 0x01;
 constexpr size_t kMaxUdpDatagramBytes = 1200;
+constexpr size_t kMinChatMessageBytes = 1;
+constexpr size_t kMaxSystemEventTextBytes = 512;
+constexpr size_t kMaxNicknameBytes = 32;
+constexpr size_t kMaxRoomNameBytes = 64;
+constexpr size_t kMaxChatPayloadBytes = 1155;
 
 enum class PacketType : uint8_t {
     ClientHello     = 0x01,
@@ -50,12 +55,18 @@ enum class CmdType : uint8_t {
     InviteCreate = 0x09,
     Error        = 0x0A,
     Disconnect   = 0x0B,
-    RoomDelete   = 0x0C
+    RoomDelete   = 0x0C,
+    ChatMessage  = 0x0D
 };
 
 namespace ControlFlags {
     constexpr uint8_t AckOnly    = 0x01;
     constexpr uint8_t HasMessage = 0x02;
+}
+
+namespace ChatFlags {
+    constexpr uint8_t IsSystem      = 0x01;
+    constexpr uint8_t HasSystemData = 0x02;
 }
 
 namespace StateFlags {
@@ -278,6 +289,21 @@ struct CmdDisconnectData {
     ErrorCode code = ErrorCode::None;
     std::string reason;
 };
+struct ChatMessageNotice {
+    uint8_t flags = 0;
+    uint32_t roomId = 0;
+    ChatMessage message;
+};
+
+enum class ChatValidationResult : uint8_t {
+    Valid = 0,
+    EmptyOrWhitespace,
+    TooLong,
+    InvalidUtf8,
+    ForbiddenControlChar
+};
+
+ChatValidationResult validateChatMessageText(std::string_view text, std::string* errorReason = nullptr);
 
 std::vector<uint8_t> encodeCmdRoomJoin(uint32_t targetRoomId);
 std::vector<uint8_t> encodeCmdRoomCreate(uint32_t parentId, uint32_t maxUsers, bool isPermanent, std::string_view name);
@@ -287,6 +313,8 @@ std::vector<uint8_t> encodeCmdTelemetry(uint16_t clientRxLossPermille, uint64_t 
 std::vector<uint8_t> encodeCmdModAction(uint8_t action, uint32_t targetUserId, uint32_t targetRoomId, std::string_view reason);
 std::vector<uint8_t> encodeCmdInviteCreate(uint32_t roleId, uint32_t maxUses, uint32_t ttlSeconds);
 std::vector<uint8_t> encodeCmdDisconnect(ErrorCode code, std::string_view reason);
+std::optional<std::vector<uint8_t>> encodeCmdChatMessage(std::string_view text);
+std::optional<std::vector<uint8_t>> encodeCmdChatMessageS2C(uint8_t flags, uint32_t roomId, const ChatMessage& msg);
 
 std::optional<RoomListChunk> decodeCmdRoomList(std::span<const uint8_t> payload);
 std::optional<UserListChunk> decodeCmdUserList(std::span<const uint8_t> payload);
@@ -299,5 +327,6 @@ std::optional<TelemetryResponse> decodeCmdTelemetryResponse(std::span<const uint
 std::optional<std::string> decodeCmdInviteCreateResponse(std::span<const uint8_t> payload);
 std::optional<CmdErrorData> decodeCmdError(std::span<const uint8_t> payload);
 std::optional<CmdDisconnectData> decodeCmdDisconnect(std::span<const uint8_t> payload);
+std::optional<ChatMessageNotice> decodeCmdChatMessage(std::span<const uint8_t> payload);
 
 } // namespace kvp::net

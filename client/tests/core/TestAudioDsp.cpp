@@ -65,6 +65,7 @@ public:
         std::lock_guard<std::mutex> lock(mu);
         speakingEvents.emplace_back(userId, isSpeaking, preset);
     }
+    void onChatMessage(const ChatMessage&) override {}
     void onInputLevelMeter(float rmsDb, bool vadTriggered) override {
         std::lock_guard<std::mutex> lock(mu);
         meterEvents.emplace_back(rmsDb, vadTriggered);

@@ -2,8 +2,8 @@
 
 [English](README.md) | **Русский**
 
-[![Version](https://img.shields.io/badge/version-1.2.0-blue.svg)](#)
-[![Protocol](https://img.shields.io/badge/protocol-KVP%20v1%20(UDP)-0ea5e9.svg)](docs/protocol.ru.md)
+[![Version](https://img.shields.io/badge/version-1.3.1-blue.svg)](#)
+[![Protocol](https://img.shields.io/badge/protocol-KVP%20v1.1.0%20(UDP)-0ea5e9.svg)](docs/protocol.ru.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 Низколатентный игровой голосовой чат с собственным UDP-протоколом **Kestrel Voice Protocol (KVP)** — с 1-RTT криптографическим хендшейком в стиле `Noise_IK`, **zero-decrypt ретрансляцией медиа на сервере**, **клиентской DSP-стилизацией голоса под рацию** и десктопным клиентом на **Qt6 Widgets** (тёмная тема, локализация `RU` / `EN`).
@@ -12,12 +12,12 @@
 
 ## Основные возможности
 
-### Протокол и безопасность (`KVP v1`)
+### Протокол и безопасность (`KVP v1.1.0`)
 * **Единый UDP-порт** (по умолчанию `42069/udp`), строгий лимит MTU **1200 байт** для исключения IP-фрагментации и маркировка QoS **DSCP `0xB8` (`EF` — Expedited Forwarding)**.
 * **1-RTT криптографический хендшейк:** статический X25519-ключ сервера + постоянный Ed25519-паспорт клиента (32-байтный seed) + эфемерный X25519 ECDH, вывод ключей через BLAKE2b-256 и AEAD-шифрование **RFC 8439 IETF ChaCha20-Poly1305**.
 * **Anti-DDoS защита:** опциональный stateless `CookieChallenge` (`0x03`) до выделения состояния сессии на сервере.
 * **Zero-decrypt ретрансляция:** сервер читает только незашифрованный заголовок маршрутизации (`SessionID`, `VoiceSeq`, `Flags`) и рассылает зашифрованные Opus-фреймы с **0 аллокаций на пакет** (`sync.Pool`).
-* **Роуминг и надёжный Control-канал:** миграция UDP-адреса через `RoamPing`/`RoamPong` (`< 100 мс`) и оконный ARQ-канал управления (окно 32 пакета) с автоматической ротацией ключей комнаты (`ROOM_REKEY`) при кике или удалении комнаты.
+* **Роуминг, надёжный ARQ и чат комнат:** миграция UDP-адреса через `RoamPing`/`RoamPong` (`< 100 мс`), оконный ARQ-канал управления (окно 32 пакета) с автоматической ротацией ключей (`ROOM_REKEY`) при кике/удалении комнаты, а также изолированный текстовый чат комнат и структурированные системные события (`CMD_CHAT_MESSAGE` `0x0D`) с token-bucket защитой от флуда.
 * **Опциональная обфускация заголовка:** маскирование первых 2 байт пакета (`enable_header_masking`) с доменом `KVP-HDR-MASK-v1`.
 
 ### Аудиоконвейер и DSP рации
@@ -28,7 +28,7 @@
 
 ### Сервер и десктопный клиент
 * **Go-сервер (`kvp-server`):** Go 1.26 (статическая сборка `CGO_ENABLED=0`), база SQLite WAL на чистом Go (`modernc.org/sqlite`), режимы входа `invite_only` / `password` / `open`, ролевая модель (`Admin`, `Moderator`, `Member`, `Guest`), постоянные и временные комнаты, закрепление никнеймов (до 5 на один Ed25519-ключ).
-* **Клиент на Qt6 (`Kestrel Voice`):** изолированное C++20-ядро `kvp_core` (без зависимости от Qt) + интерфейс на `Qt6::Widgets` с тёмной темой, переключением языка `Русский` / `English`, мастером создания паспорта и Recovery Key, парсером приглашений `kvp://`, системным треем (`minimizeToTrayOnClose`), оверлеем говорящих и глобальными хоткеями Push-to-Talk / Mute (WinAPI / X11).
+* **Клиент на Qt6 (`Kestrel Voice v1.3.1`):** изолированное C++20-ядро `kvp_core` (без зависимости от Qt) + интерфейс на `Qt6::Widgets` с тёмной темой, переключением языка `Русский` / `English`, сворачиваемым чатом комнаты с локализованными системными событиями, оверлеем говорящих и всплывающих сообщений чата, мастером создания паспорта и Recovery Key, парсером приглашений `kvp://`, системным треем (`minimizeToTrayOnClose`) и глобальными хоткеями Push-to-Talk / Mute (WinAPI / X11).
 
 ---
 
@@ -44,7 +44,7 @@
 │   ├── src/input/           # Глобальные горячие клавиши (WinAPI / X11)
 │   ├── src/mock/            # MockVoiceCoreEngine для автономной сборки UI (-DKVP_USE_MOCK_CORE=ON)
 │   ├── resources/           # Иконки, трей, dark.qss, Win32-ресурсы kvp.rc
-│   └── tests/core/          # Юнит-тесты Catch2 (тест-векторы, DSP, регрессии)
+│   └── tests/core/          # Юнит-тесты Catch2 (тест-векторы, DSP, чат, регрессии)
 ├── server/                  # Go-сервер (модуль kvp-server)
 │   ├── cmd/server/          # Точка входа и CLI-флаги
 │   └── internal/            # proto, crypto, arq, media relay, rooms, SQLite store, DSCP

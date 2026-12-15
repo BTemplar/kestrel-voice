@@ -53,6 +53,9 @@ public:
     void createTempRoom(const std::string& name, uint32_t parentId, uint32_t maxUsers) override;
     void deleteRoom(uint32_t roomId) override;
 
+    // Room chat (CR-005)
+    void sendChatMessage(const std::string& text) override;
+
     // Local voice controls
     void setSelfMuted(bool muted) override;
     void setDeafened(bool deafened) override;

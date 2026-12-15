@@ -1105,6 +1105,15 @@ QWidget* SettingsDialog::createAppearanceNetworkTab() {
         overlayOpacityLabel_->setText(QStringLiteral("%1%").arg(val));
     });
 
+    overlayShowChatCheck_ = new QCheckBox(uiGroup);
+    uf->addRow(QString(), overlayShowChatCheck_);
+
+    overlayChatDurationSpin_ = new QSpinBox(uiGroup);
+    overlayChatDurationSpin_->setRange(1, 30);
+    overlayChatDurationSpin_->setValue(3);
+    uf->addRow(makeTranslatableLabel("Время отображения (сек):", "Display duration (sec):", uiGroup),
+               overlayChatDurationSpin_);
+
     minimizeTrayCheck_ = new QCheckBox(uiGroup);
     uf->addRow(QString(), minimizeTrayCheck_);
 
@@ -1122,6 +1131,9 @@ QWidget* SettingsDialog::createAppearanceNetworkTab() {
         overlayCornerCombo_->setItemText(1, trUi("Правый верхний угол", "Top Right"));
         overlayCornerCombo_->setItemText(2, trUi("Левый нижний угол", "Bottom Left"));
         overlayCornerCombo_->setItemText(3, trUi("Правый нижний угол", "Bottom Right"));
+        overlayShowChatCheck_->setText(trUi("Показывать сообщения чата в оверлее",
+                                            "Show chat messages in overlay"));
+        overlayChatDurationSpin_->setSuffix(trUi(" сек", " sec"));
         minimizeTrayCheck_->setText(trUi("Сворачивать в системный трей при закрытии окна",
                                          "Minimize to system tray on close"));
         autoStartCheck_->setText(trUi("Запускать вместе с ОС", "Launch on system startup"));
@@ -1221,6 +1233,8 @@ void SettingsDialog::loadFromState() {
     overlayEnabledCheck_->setChecked(prefs_.overlayEnabled);
     selectComboData(overlayCornerCombo_, static_cast<int>(prefs_.overlayCorner));
     overlayOpacitySlider_->setValue(prefs_.overlayOpacityPercent);
+    overlayShowChatCheck_->setChecked(prefs_.overlayShowChatMessages);
+    overlayChatDurationSpin_->setValue(std::clamp(prefs_.overlayChatDurationSec, 1, 30));
     minimizeTrayCheck_->setChecked(prefs_.minimizeToTrayOnClose);
     autoStartCheck_->setChecked(prefs_.autoStartWithOs);
 
@@ -1272,6 +1286,8 @@ void SettingsDialog::gatherToState() {
     prefs_.overlayEnabled = overlayEnabledCheck_->isChecked();
     prefs_.overlayCorner = static_cast<OverlayCorner>(overlayCornerCombo_->currentData().toInt());
     prefs_.overlayOpacityPercent = overlayOpacitySlider_->value();
+    prefs_.overlayShowChatMessages = overlayShowChatCheck_->isChecked();
+    prefs_.overlayChatDurationSec = std::clamp(overlayChatDurationSpin_->value(), 1, 30);
     prefs_.minimizeToTrayOnClose = minimizeTrayCheck_->isChecked();
     prefs_.autoStartWithOs = autoStartCheck_->isChecked();
 }

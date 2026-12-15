@@ -291,8 +291,12 @@ UiPreferences AppSettingsStore::loadPreferences() const {
         std::clamp(s.value(QStringLiteral("overlayCorner"), 0).toInt(), 0, 3));
     p.overlayOpacityPercent = std::clamp(
         s.value(QStringLiteral("overlayOpacityPercent"), 85).toInt(), 30, 100);
+    p.overlayShowChatMessages = s.value(QStringLiteral("overlayShowChatMessages"), true).toBool();
+    p.overlayChatDurationSec = std::clamp(
+        s.value(QStringLiteral("overlayChatDurationSec"), 3).toInt(), 1, 30);
     p.minimizeToTrayOnClose = s.value(QStringLiteral("minimizeToTrayOnClose"), true).toBool();
     p.autoStartWithOs = s.value(QStringLiteral("autoStartWithOs"), false).toBool();
+    p.chatPanelVisible = s.value(QStringLiteral("chatPanelVisible"), true).toBool();
     p.whisperTargetRoomId = s.value(QStringLiteral("whisperTargetRoomId"), 0).toUInt();
     s.endGroup();
 
@@ -325,8 +329,11 @@ void AppSettingsStore::savePreferences(const UiPreferences& p) const {
     s.setValue(QStringLiteral("overlayEnabled"), p.overlayEnabled);
     s.setValue(QStringLiteral("overlayCorner"), static_cast<int>(p.overlayCorner));
     s.setValue(QStringLiteral("overlayOpacityPercent"), p.overlayOpacityPercent);
+    s.setValue(QStringLiteral("overlayShowChatMessages"), p.overlayShowChatMessages);
+    s.setValue(QStringLiteral("overlayChatDurationSec"), std::clamp(p.overlayChatDurationSec, 1, 30));
     s.setValue(QStringLiteral("minimizeToTrayOnClose"), p.minimizeToTrayOnClose);
     s.setValue(QStringLiteral("autoStartWithOs"), p.autoStartWithOs);
+    s.setValue(QStringLiteral("chatPanelVisible"), p.chatPanelVisible);
     s.remove(QStringLiteral("enableHeaderMasking"));
     s.setValue(QStringLiteral("whisperTargetRoomId"), p.whisperTargetRoomId);
     s.endGroup();

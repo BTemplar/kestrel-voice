@@ -1,6 +1,7 @@
 #ifndef KVP_VOICE_CORE_ENGINE_H
 #define KVP_VOICE_CORE_ENGINE_H
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -10,8 +11,28 @@
 namespace kvp {
 
 // -----------------------------------------------------------------------------
-// Константы и перечисления Kestrel Voice Protocol (KVP)
+// Константы версий и перечисления Kestrel Voice Protocol (KVP)
 // -----------------------------------------------------------------------------
+
+// Версия спецификации протокола Kestrel Voice Protocol (KVP v1.1.0 поверх ProtoVersion = 0x01)
+inline constexpr uint16_t kProtocolVersionMajor = 1;
+inline constexpr uint16_t kProtocolVersionMinor = 1;
+inline constexpr uint16_t kProtocolVersionPatch = 0;
+inline constexpr const char* kProtocolVersion = "1.1.0";
+
+// Устаревшие алиасы обратной совместимости (CR-006: используйте kProtocolVersion*)
+inline constexpr uint16_t kCoreVersionMajor = kProtocolVersionMajor;
+inline constexpr uint16_t kCoreVersionMinor = kProtocolVersionMinor;
+inline constexpr uint16_t kCoreVersionPatch = kProtocolVersionPatch;
+inline constexpr const char* kCoreVersion = kProtocolVersion;
+
+// Версия клиента / UI (третья цифра зарезервирована под багфиксы)
+inline constexpr uint16_t kClientVersionMajor = 1;
+inline constexpr uint16_t kClientVersionMinor = 3;
+inline constexpr uint16_t kClientVersionPatch = 1;
+inline constexpr const char* kClientVersion = "1.3.1";
+
+inline constexpr size_t kMaxChatMessageBytes = 1024;
 
 enum class ConnectionState : uint8_t {
     Disconnected = 0,
@@ -62,7 +83,21 @@ enum class ActivationMode : uint8_t {
 enum class AntiLossLevel : uint8_t {
     Normal    = 0, // Потери 0–3%: 1 фрейм Opus 20 мс
     OpusFEC   = 1, // Потери 3–8%: встроенный In-Band FEC
-    Piggyback = 2  // Потери > 8%: дублирование прошлого фреймa (Flags.Piggyback = 1)
+    Piggyback = 2  // Потери > 8%: дублирование прошлого фрейма (Flags.Piggyback = 1)
+};
+
+// Тип структурированного системного события в чате (CR-006; синхронно с CMD_CHAT_MESSAGE 0x0D)
+enum class SystemEventType : uint8_t {
+    None                   = 0, // Обычное сообщение или нетипизированное событие (использовать text)
+    UserJoined             = 1, // Вход участника (targetNick, roomName)
+    UserLeft               = 2, // Выход/отключение (targetNick, roomName, flag: false=disconnect, true=timeout)
+    UserMovedRoom          = 3, // Переход между комнатами (targetNick, fromRoomName, toRoomName, actorNick [опц.], flag: false=из старой, true=в новой)
+    UserNickChanged        = 4, // Смена ника (actorNick=старый ник, targetNick=новый ник)
+    RoomCreated            = 5, // Создание комнаты (roomName, actorNick [опц.], flag: true=permanent, false=temporary)
+    RoomDeleted            = 6, // Удаление комнаты (roomName, actorNick [опц.], flag: true=принудительно, false=автоудаление)
+    PrioritySpeakerChanged = 7, // Изменение Priority Speaker (targetNick, actorNick [опц.], flag: true=вкл, false=выкл)
+    UserKicked             = 8, // Кик модератором (actorNick, targetNick, roomName)
+    UserBanned             = 9  // Бан модератором (actorNick, targetNick, roomName)
 };
 
 // Битовая маска прав (идентична roles.permissions в SQLite на Go-сервере)
@@ -178,6 +213,27 @@ struct NetworkTelemetry {
     uint32_t currentBitrateBps = 32000;
 };
 
+// Структурированные параметры системного события для клиентской локализации (CR-006)
+struct SystemEventData {
+    SystemEventType eventType = SystemEventType::None;
+    std::string actorNick;
+    std::string targetNick;
+    std::string roomName;
+    std::string fromRoomName;
+    std::string toRoomName;
+    bool flag = false;
+};
+
+// Сообщение текстового чата комнаты или системное событие (CR-005, CR-006)
+struct ChatMessage {
+    uint32_t senderId = 0;       // 0 для системных событий (isSystem == true)
+    std::string senderNick;      // Ник отправителя (пусто при isSystem == true)
+    std::string text;            // UTF-8 текст (1..kMaxChatMessageBytes) или резервный fallback системного события
+    uint64_t timestampMs = 0;    // Серверное время Unix ms
+    bool isSystem = false;       // true = системное событие комнаты
+    SystemEventData systemEvent; // Параметры для локализации системного события на клиенте (CR-006)
+};
+
 // -----------------------------------------------------------------------------
 // Интерфейс событий (Core -> UI)
 // ВАЖНО: методы могут вызываться из рабочих потоков ядра!
@@ -199,6 +255,9 @@ public:
     virtual void onUserLeft(uint32_t userId) = 0;
     virtual void onUserUpdated(const UserInfo& user) = 0;
     virtual void onUserSpeakingChanged(uint32_t userId, bool isSpeaking, RadioPreset preset) = 0;
+
+    // Текстовый чат комнаты и системные события (CR-005, CR-006)
+    virtual void onChatMessage(const ChatMessage& msg) = 0;
 
     // Вызывается ~20 раз/сек (для живой шкалы VAD и калибровки микрофона)
     virtual void onInputLevelMeter(float rmsDb, bool vadTriggered) = 0;
@@ -255,6 +314,9 @@ public:
     }
     // Удаление комнаты (требует Permission::ManageRooms; корневую комнату удалить нельзя)
     virtual void deleteRoom(uint32_t roomId) = 0;
+
+    // Текстовый чат в текущей комнате клиента (CR-005)
+    virtual void sendChatMessage(const std::string& text) = 0;
 
     // Локальное управление голосом и хоткеи
     virtual void setSelfMuted(bool muted) = 0;

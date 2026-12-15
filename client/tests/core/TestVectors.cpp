@@ -39,6 +39,15 @@ std::vector<uint8_t> hexToVec(const std::string& hex) {
 TEST_CASE("Kestrel Voice Protocol (KVP) canonical test vectors (tests/vectors.json)", "[vectors][crypto]") {
     const auto root = kvp::test::JsonParser::parseFile(KVP_VECTORS_PATH);
     CHECK(root["protocol_name"].asString() == "Kestrel Voice Protocol");
+    CHECK(root["protocol_semver"].asString() == kProtocolVersion);
+    CHECK(root["client_version"].asString() == kClientVersion);
+#ifdef KVP_PROTOCOL_VERSION
+    CHECK(std::string(KVP_PROTOCOL_VERSION) == "1.1.0");
+    CHECK(std::string(KVP_PROTOCOL_VERSION) == kProtocolVersion);
+#endif
+#ifdef KVP_CORE_VERSION
+    CHECK(std::string(KVP_CORE_VERSION) == kCoreVersion);
+#endif
     const auto& keys = root["keys"];
     const auto& kdf = root["kdf"];
     const auto& inv = root["invite_and_recovery"];
@@ -432,6 +441,119 @@ TEST_CASE("Kestrel Voice Protocol (KVP) canonical test vectors (tests/vectors.js
         CHECK(ul->users[0].isSelfMuted == true);
         CHECK(ul->users[1].id == 102u);
         CHECK(ul->users[1].isPrioritySpeaker == false);
+    }
+
+    SECTION("CR-005 / CR-006 CMD_CHAT_MESSAGE C2S, S2C, and structured system events") {
+        const Key32 maskKey = computeHeaderMaskKey(serverStaticPub);
+        const Key32 kC2s = hexToArray<32>(kdf["k_c2s_hex"].asString());
+        const Key32 kS2c = hexToArray<32>(kdf["k_s2c_hex"].asString());
+
+        // 1. control_chat_message_c2s
+        const auto& c2sVec = root["control_chat_message_c2s"];
+        const std::string c2sText = "Привет, Alpha squad!";
+        REQUIRE(validateChatMessageText(c2sText) == ChatValidationResult::Valid);
+        auto c2sPayload = encodeCmdChatMessage(c2sText);
+        REQUIRE(c2sPayload.has_value());
+        CHECK(toHex(*c2sPayload) == c2sVec["cmd_payload_hex"].asString());
+
+        ControlPacketData txChat;
+        txChat.flags = static_cast<uint8_t>(c2sVec["flags"].asUInt64());
+        txChat.sessionId = static_cast<uint32_t>(c2sVec["session_id"].asUInt64());
+        txChat.wireSeq = c2sVec["wire_seq"].asUInt64();
+        txChat.ackReliableSeq = static_cast<uint32_t>(c2sVec["ack_reliable_seq"].asUInt64());
+        txChat.ackBitmap = static_cast<uint32_t>(c2sVec["ack_bitmap"].asUInt64());
+        txChat.reliableSeq = static_cast<uint32_t>(c2sVec["reliable_seq"].asUInt64());
+        txChat.cmdType = static_cast<CmdType>(c2sVec["cmd_type"].asUInt64());
+        txChat.cmdPayload = *c2sPayload;
+        CHECK(txChat.cmdType == CmdType::ChatMessage);
+
+        auto pktC2s = buildControlPacket(txChat, Direction::ClientToServer, kC2s);
+        CHECK(toHex(pktC2s) == c2sVec["packet_hex"].asString());
+        REQUIRE(applyHeaderMask(pktC2s, maskKey));
+        CHECK(toHex(pktC2s) == c2sVec["masked_packet_hex"].asString());
+
+        // 2. control_chat_message_s2c
+        const auto& s2cVec = root["control_chat_message_s2c"];
+        auto s2cBytes = hexToVec(s2cVec["masked_packet_hex"].asString());
+        REQUIRE(removeHeaderMask(s2cBytes, maskKey));
+        CHECK(toHex(s2cBytes) == s2cVec["packet_hex"].asString());
+
+        auto parsedS2c = parseControlPacket(s2cBytes, Direction::ServerToClient, kS2c);
+        REQUIRE(parsedS2c.has_value());
+        CHECK(parsedS2c->cmdType == CmdType::ChatMessage);
+        CHECK(toHex(parsedS2c->cmdPayload) == s2cVec["cmd_payload_hex"].asString());
+
+        auto userNotice = decodeCmdChatMessage(parsedS2c->cmdPayload);
+        REQUIRE(userNotice.has_value());
+        CHECK(userNotice->flags == 0x00);
+        CHECK(userNotice->roomId == 1u);
+        CHECK(userNotice->message.senderId == 1001u);
+        CHECK(userNotice->message.senderNick == "AlphaWolf");
+        CHECK(userNotice->message.text == c2sText);
+        CHECK(userNotice->message.timestampMs == 1795866515500ULL);
+        CHECK_FALSE(userNotice->message.isSystem);
+
+        auto reencodedUser = encodeCmdChatMessageS2C(userNotice->flags, userNotice->roomId, userNotice->message);
+        REQUIRE(reencodedUser.has_value());
+        CHECK(toHex(*reencodedUser) == s2cVec["cmd_payload_hex"].asString());
+
+        // 3. control_chat_system_event_s2c
+        const auto& sysVec = root["control_chat_system_event_s2c"];
+        auto sysBytes = hexToVec(sysVec["masked_packet_hex"].asString());
+        REQUIRE(removeHeaderMask(sysBytes, maskKey));
+        CHECK(toHex(sysBytes) == sysVec["packet_hex"].asString());
+
+        auto parsedSys = parseControlPacket(sysBytes, Direction::ServerToClient, kS2c);
+        REQUIRE(parsedSys.has_value());
+        CHECK(parsedSys->cmdType == CmdType::ChatMessage);
+        CHECK(toHex(parsedSys->cmdPayload) == sysVec["cmd_payload_hex"].asString());
+
+        auto sysNotice = decodeCmdChatMessage(parsedSys->cmdPayload);
+        REQUIRE(sysNotice.has_value());
+        CHECK(sysNotice->flags == ChatFlags::IsSystem);
+        CHECK(sysNotice->roomId == 1u);
+        CHECK(sysNotice->message.senderId == 0u);
+        CHECK(sysNotice->message.senderNick.empty());
+        CHECK(sysNotice->message.text == "AlphaWolf joined Lobby");
+        CHECK(sysNotice->message.timestampMs == 1795866515600ULL);
+        CHECK(sysNotice->message.isSystem == true);
+        CHECK(sysNotice->message.systemEvent.eventType == SystemEventType::None);
+
+        auto reencodedSys = encodeCmdChatMessageS2C(sysNotice->flags, sysNotice->roomId, sysNotice->message);
+        REQUIRE(reencodedSys.has_value());
+        CHECK(toHex(*reencodedSys) == sysVec["cmd_payload_hex"].asString());
+
+        // 4. control_chat_system_structured_s2c (CR-006)
+        const auto& structVec = root["control_chat_system_structured_s2c"];
+        auto structBytes = hexToVec(structVec["masked_packet_hex"].asString());
+        REQUIRE(removeHeaderMask(structBytes, maskKey));
+        CHECK(toHex(structBytes) == structVec["packet_hex"].asString());
+
+        auto parsedStruct = parseControlPacket(structBytes, Direction::ServerToClient, kS2c);
+        REQUIRE(parsedStruct.has_value());
+        CHECK(parsedStruct->cmdType == CmdType::ChatMessage);
+        CHECK(toHex(parsedStruct->cmdPayload) == structVec["cmd_payload_hex"].asString());
+
+        auto structNotice = decodeCmdChatMessage(parsedStruct->cmdPayload);
+        REQUIRE(structNotice.has_value());
+        CHECK(structNotice->flags == (ChatFlags::IsSystem | ChatFlags::HasSystemData));
+        CHECK(structNotice->roomId == 2u);
+        CHECK(structNotice->message.senderId == 0u);
+        CHECK(structNotice->message.senderNick.empty());
+        CHECK(structNotice->message.text == "AlphaWolf joined Command from Lobby");
+        CHECK(structNotice->message.timestampMs == 1795866515700ULL);
+        CHECK(structNotice->message.isSystem == true);
+        CHECK(structNotice->message.systemEvent.eventType == SystemEventType::UserMovedRoom);
+        CHECK(structNotice->message.systemEvent.flag == true);
+        CHECK(structNotice->message.systemEvent.actorNick == "Commander");
+        CHECK(structNotice->message.systemEvent.targetNick == "AlphaWolf");
+        CHECK(structNotice->message.systemEvent.roomName.empty());
+        CHECK(structNotice->message.systemEvent.fromRoomName == "Lobby");
+        CHECK(structNotice->message.systemEvent.toRoomName == "Command");
+
+        auto reencodedStruct = encodeCmdChatMessageS2C(structNotice->flags, structNotice->roomId, structNotice->message);
+        REQUIRE(reencodedStruct.has_value());
+        CHECK(toHex(*reencodedStruct) == structVec["cmd_payload_hex"].asString());
     }
 
     SECTION("RoamPing and RoamPong") {

@@ -1,4 +1,5 @@
 #include "ui/AboutDialog.h"
+#include "core/VoiceCoreEngine.h"
 #include "ui/ThemeHelper.h"
 #include "ui/UiLocalization.h"
 
@@ -48,7 +49,8 @@ AboutDialog::AboutDialog(QWidget* parent)
     titleBox->addWidget(subtitleLabel);
     headerRow->addLayout(titleBox, 1);
 
-    auto* versionBadge = new QLabel(QStringLiteral("v1.2.0"), this);
+    auto* versionBadge = new QLabel(
+        QStringLiteral("v%1").arg(QString::fromLatin1(kvp::kClientVersion)), this);
     versionBadge->setObjectName(QStringLiteral("statusBadge"));
     versionBadge->setAlignment(Qt::AlignCenter);
     versionBadge->setStyleSheet(QStringLiteral("color: #3B82F6; border-color: #3B82F6;"));
@@ -71,7 +73,9 @@ AboutDialog::AboutDialog(QWidget* parent)
     infoForm->setContentsMargins(14, 12, 14, 12);
     infoForm->setSpacing(8);
 
-    auto* protoLabel = new QLabel(QStringLiteral("Kestrel Voice Protocol (KVP v1)"), infoCard);
+    auto* protoLabel = new QLabel(
+        QStringLiteral("Kestrel Voice Protocol (KVP) v%1").arg(QString::fromLatin1(kvp::kProtocolVersion)),
+        infoCard);
     infoForm->addRow(trUi("Протокол:", "Protocol:"), protoLabel);
 
     auto* authorLabel = new QLabel(QStringLiteral("BTemplar"), infoCard);

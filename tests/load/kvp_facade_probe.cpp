@@ -27,6 +27,63 @@
 
 namespace {
 
+std::string escapeChatInline(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+        case '\\':
+            out += "\\\\";
+            break;
+        case '\n':
+            out += "\\n";
+            break;
+        case '\r':
+            out += "\\r";
+            break;
+        case '\t':
+            out += "\\t";
+            break;
+        default:
+            out.push_back(c);
+            break;
+        }
+    }
+    return out;
+}
+
+std::string unescapeChatInline(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\\' && i + 1 < s.size()) {
+            const char nxt = s[i + 1];
+            if (nxt == '\\') {
+                out.push_back('\\');
+                ++i;
+                continue;
+            }
+            if (nxt == 'n') {
+                out.push_back('\n');
+                ++i;
+                continue;
+            }
+            if (nxt == 'r') {
+                out.push_back('\r');
+                ++i;
+                continue;
+            }
+            if (nxt == 't') {
+                out.push_back('\t');
+                ++i;
+                continue;
+            }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
 struct ProbeArgs {
     std::string configDir;
     std::string nick = "FacadeProbeUser";
@@ -42,6 +99,7 @@ struct ProbeArgs {
     bool restartAfterWizard = false;
     bool utf8CyrillicSubdir = false;
     bool dumpRooms = false;
+    bool dumpChat = false;
     bool stdinCmds = false;
     bool applyNick = false;
     std::string createPermRoom;
@@ -68,6 +126,7 @@ void printUsage() {
               << "  --restart-after-wizard     Shutdown and re-create engine after identity creation\n"
               << "  --utf8-cyrillic-subdir     Create UTF-16 Cyrillic subdir and pass UTF-8 std::string (like QString::toStdString)\n"
               << "  --dump-rooms               Print ROOM_ITEM / USER_ITEM / USER_JOINED / USER_UPDATED lines\n"
+              << "  --dump-chat                Print CHAT_MSG lines (incl. CR-006 SystemEventData) for onChatMessage()\n"
               << "  --stdin-cmds               Read interactive commands from stdin after WELCOME\n"
               << "  --create-perm-room <name>  Call engine->createRoom(name, 0, 10, true) after WELCOME\n"
               << "  --create-temp-room <name>  Call engine->createRoom(name, 0, 10, false) after WELCOME\n"
@@ -139,6 +198,8 @@ bool parseArgs(const std::vector<std::string>& rawArgs, ProbeArgs& args) {
             args.utf8CyrillicSubdir = true;
         } else if (a == "--dump-rooms") {
             args.dumpRooms = true;
+        } else if (a == "--dump-chat") {
+            args.dumpChat = true;
         } else if (a == "--stdin-cmds") {
             args.stdinCmds = true;
         } else if (a == "--create-perm-room") {
@@ -178,7 +239,8 @@ bool parseArgs(const std::vector<std::string>& rawArgs, ProbeArgs& args) {
 
 class ProbeListener final : public kvp::IVoiceCoreListener {
 public:
-    explicit ProbeListener(bool dumpRooms) : dumpRooms_(dumpRooms) {}
+    ProbeListener(bool dumpRooms, bool dumpChat)
+        : dumpRooms_(dumpRooms), dumpChat_(dumpChat) {}
 
     void onConnectionStateChanged(kvp::ConnectionState state) override {
         {
@@ -279,6 +341,24 @@ public:
     }
 
     void onUserSpeakingChanged(uint32_t, bool, kvp::RadioPreset) override {}
+
+    void onChatMessage(const kvp::ChatMessage& msg) override {
+        if (!dumpChat_) return;
+        std::lock_guard<std::mutex> lk(ioMu_);
+        std::cout << "CHAT_MSG sys=" << (msg.isSystem ? 1 : 0)
+                  << " sender=" << msg.senderId
+                  << " ts=" << msg.timestampMs
+                  << " ev=" << static_cast<int>(msg.systemEvent.eventType)
+                  << " flag=" << (msg.systemEvent.flag ? 1 : 0)
+                  << " actor=" << escapeChatInline(msg.systemEvent.actorNick)
+                  << " target=" << escapeChatInline(msg.systemEvent.targetNick)
+                  << " room=" << escapeChatInline(msg.systemEvent.roomName)
+                  << " from=" << escapeChatInline(msg.systemEvent.fromRoomName)
+                  << " to=" << escapeChatInline(msg.systemEvent.toRoomName)
+                  << " nick=" << escapeChatInline(msg.senderNick)
+                  << " text=" << escapeChatInline(msg.text) << "\n" << std::flush;
+    }
+
     void onInputLevelMeter(float, bool) override {}
     void onTelemetryUpdated(const kvp::NetworkTelemetry&) override {}
     void onInviteCreated(const std::string&) override {}
@@ -310,6 +390,7 @@ public:
 
 private:
     bool dumpRooms_ = false;
+    bool dumpChat_ = false;
     std::mutex ioMu_;
     std::mutex mu_;
     std::condition_variable cv_;
@@ -353,6 +434,10 @@ void processStdinCommands(kvp::IVoiceCoreEngine& engine) {
             engine.createRoom(arg, 0, 10, false);
         } else if (cmd == "DELETE_ROOM") {
             engine.deleteRoom(static_cast<uint32_t>(std::stoul(arg)));
+        } else if (cmd == "SEND_CHAT") {
+            engine.sendChatMessage(arg);
+        } else if (cmd == "SEND_CHAT_ESCAPED") {
+            engine.sendChatMessage(unescapeChatInline(arg));
         } else if (cmd == "SLEEP") {
             std::this_thread::sleep_for(std::chrono::milliseconds(std::stoi(arg)));
         } else {
@@ -463,7 +548,7 @@ int runProbe(const std::vector<std::string>& rawArgs) {
         return 1;
     }
 
-    ProbeListener listener(args.dumpRooms);
+    ProbeListener listener(args.dumpRooms, args.dumpChat);
     engine->setListener(&listener);
 
     std::cout << "CONNECTING host=" << params.host

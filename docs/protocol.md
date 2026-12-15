@@ -21,7 +21,8 @@ This document specifies the wire packet formats, cryptography, reliable control 
 
 ### 1.1. Protocol Identifiers & Domain Labels
 
-* **Protocol & Version:** **Kestrel Voice Protocol (KVP)**, `ProtoVersion = 0x01`.
+* **Protocol & Version:** **Kestrel Voice Protocol (KVP) v1.1.0** (`ProtoVersion = 0x01` on wire; `protocol_version = "1.1.0"` in [kvp_constants.json](../proto/kvp_constants.json) and `protocol_semver = "1.1.0"` in [vectors.json](../tests/vectors.json)).
+* **Client Version Policy:** Desktop client / UI follows `MAJOR.MINOR.PATCH` (`v1.3.1`, with the patch digit reserved for bugfixes).
 * **URI Scheme:** `kvp://` (case-insensitive; see [Section 8](#8-kvp-uri-and-recovery-key-formats)).
 * **Cryptographic Domain Labels:** `KVP-HDR-MASK-v1`, `KVP-INIT-v1`, `KVP-AUTH-v1`, `KVP-COOKIE-v1`, `KVP-SESSION-v1`, `KVP-KEYS-v1`, `KVP-RECOVERY-v1` (see [kvp_constants.json](../proto/kvp_constants.json) and reference test vectors [vectors.json](../tests/vectors.json)).
 
@@ -223,6 +224,7 @@ Including `SenderUserID` in the `Voice` nonce prevents nonce reuse across simult
 | `0x0A` | `CMD_ERROR` | S → C | `ErrorCode(u16) \| DetailsLen(u16) \| DetailsUTF8` |
 | `0x0B` | `CMD_DISCONNECT` | C ↔ S | `ErrorCode(u16) \| ReasonLen(u8) \| ReasonUTF8` |
 | `0x0C` | `CMD_ROOM_DELETE` | C ↔ S | C→S: `RoomID(u32)`<br>S→C: `RoomID(u32)` |
+| `0x0D` | `CMD_CHAT_MESSAGE` | C ↔ S | C→S: `TextLen(u16) \| TextUTF8`<br>S→C: `Flags(u8) \| RoomID(u32) \| SenderUserID(u32) \| TimestampMs(u64) \| NickLen(u8) \| NickUTF8 \| TextLen(u16) \| TextUTF8` `[+ SystemEventBlock when Flags & 0x02]` |
 
 **`CMD_ROOM_CREATE` (`0x04`) Rules:**
 - `IsPermanent` (`uint8`):
@@ -237,6 +239,41 @@ Including `SenderUserID` in the `Voice` nonce prevents nonce reuse across simult
 - Requires `ManageRooms` (otherwise `PermissionDenied`). Deleting the default root room (`RoomID == 1`, `Lobby`) is forbidden (`PermissionDenied`); unknown `RoomID` returns `InternalError`.
 - Child rooms (`parent_id == RoomID`) are reparented to root (`parent_id = 0`).
 - All occupants of the deleted room are moved to `Lobby` (`RoomID = 1`): moved users receive `CMD_ROOM_REKEY` with `Lobby`'s current key and `KeyEpoch`, all sessions receive `CMD_ROOM_JOIN` and updated `CMD_ROOM_LIST`, and the requester receives `CMD_ROOM_DELETE` (`RoomID`).
+
+**`CMD_CHAT_MESSAGE` (`0x0D`) Rules (Room Text Chat & Structured System Events):**
+- **Client → Server (C→S):**
+  - Payload: `TextLen(u16 BE) | TextUTF8(TextLen bytes)`. Minimum length is `3` bytes; `2 + TextLen == len(CmdPayload)`.
+  - Messages are always scoped to the sender's current room (`RoomID` is derived server-side from the active session).
+- **Text Validation & Length Limits:**
+  - Must be valid UTF-8 with no `0x00` bytes or non-printable control characters `< 0x20` (except `\n` and `\t`), and non-empty after whitespace trimming (`>= 1` byte).
+  - User message maximum length: **`1024` UTF-8 bytes**. With `Control` (14 B), `ControlInner` (15 B), S→C `CMD_CHAT_MESSAGE` header (20 B + up to 32 B nickname), and Poly1305 tag (16 B), the worst-case UDP datagram is `1121` bytes (`<= 1200` B MTU).
+  - Invalid, empty, or oversized messages are rejected with `CMD_ERROR` (`InternalError`).
+- **Server Flood Rate Limit:**
+  - Per-session token bucket: **burst of `5` messages**, refilling **`1` message per `1000 ms`**. Excess messages are dropped and answered with `CMD_ERROR` (`InternalError`, `"chat rate limit exceeded"`).
+- **Server → Client (S→C) Broadcast:**
+  - Base header: `Flags(u8) | RoomID(u32 BE) | SenderUserID(u32 BE) | TimestampMs(u64 BE) | NickLen(u8) | NickUTF8 | TextLen(u16 BE) | TextUTF8`.
+  - `Flags` bits:
+    - `bit 0` (`0x01`): `IsSystem` (`0` = user message, `1` = room/server system event)
+    - `bit 1` (`0x02`): `HasSystemData` (`1` = followed by `SystemEventBlock`; valid only when `IsSystem = 1`, i.e. `Flags = 0x03`)
+    - `bits 2..7`: reserved (`0`)
+  - When `IsSystem = 0`, the server broadcasts to all active sessions in `sender.RoomID` (including the sender for authoritative `TimestampMs` confirmation), with `20 + NickLen + TextLen == len(CmdPayload)`, `NickLen <= 32`, `1 <= TextLen <= 1024`.
+- **Structured `SystemEventBlock` (when `Flags & 0x02 != 0`):**
+  - Appended immediately after `TextUTF8` in Big-Endian:
+    `EventType(u8) | EventFlag(u8: 0 or 1) | ActorNickLen(u8) | ActorNickUTF8 | TargetNickLen(u8) | TargetNickUTF8 | RoomNameLen(u8) | RoomNameUTF8 | FromRoomNameLen(u8) | FromRoomNameUTF8 | ToRoomNameLen(u8) | ToRoomNameUTF8`
+  - Bounds: `SenderUserID = 0`, `NickLen = 0`, `TextLen <= 512` (English fallback string), `ActorNickLen <= 32`, `TargetNickLen <= 32`, `RoomNameLen <= 64`, `FromRoomNameLen <= 64`, `ToRoomNameLen <= 64`, `EventFlag` in `{0, 1}`, and total `len(CmdPayload) <= 1155` bytes (strictly `<= 1200` B UDP MTU).
+
+  | `EventType` | Name | Populated `SystemEventData` Fields | Trigger |
+  | :--- | :--- | :--- | :--- |
+  | `0` | `None` | *(empty)* | Untyped system event or user chat message (uses `TextUTF8`) |
+  | `1` | `UserJoined` | `targetNick`, `roomName` | Client finishes handshake and enters `AssignedRoomID` |
+  | `2` | `UserLeft` | `targetNick`, `roomName`, `flag` (`false`=disconnect, `true`=ghost timeout) | Disconnect or ghost timeout (not sent on `SessionReplaced`) |
+  | `3` | `UserMovedRoom` | `targetNick`, `fromRoomName`, `toRoomName`, `actorNick` (optional), `flag` (`false`=old room, `true`=new room) | Voluntary room switch, `MoveRoom`, or `Lobby` fallback after room deletion |
+  | `4` | `UserNickChanged` | `actorNick` (old), `targetNick` (new) | In-session nickname change via `CMD_USER_STATE` |
+  | `5` | `RoomCreated` | `roomName`, `actorNick`, `flag` (`true`=permanent, `false`=temporary) | `CMD_ROOM_CREATE` broadcast to all active sessions |
+  | `6` | `RoomDeleted` | `roomName`, `actorNick` (optional), `flag` (`true`=admin delete, `false`=empty temp cleanup) | `CMD_ROOM_DELETE` or automatic empty temporary room cleanup |
+  | `7` | `PrioritySpeakerChanged` | `targetNick`, `actorNick`, `flag` (`true`=enabled, `false`=disabled) | `CMD_MOD_ACTION` (`PrioritySpeakerOn` / `Off`) |
+  | `8` | `UserKicked` | `actorNick`, `targetNick`, `roomName` | `CMD_MOD_ACTION` (`Kick`) sent to previous room |
+  | `9` | `UserBanned` | `actorNick`, `targetNick`, `roomName` | `CMD_MOD_ACTION` (`Ban`) sent to previous room |
 
 **`RoomRecord` Layout:**
 `RoomID(u32) | ParentID(u32) | MaxUsers(u32) | BitrateLimitBps(u32) | MinRolePriority(i32) | IsPermanent(u8) | NameLen(u8) | NameUTF8`
@@ -260,7 +297,7 @@ Including `SenderUserID` in the `Voice` nonce prevents nonce reuse across simult
 
 **Priority Speaker Rules:**
 - Toggled via `CMD_MOD_ACTION` (`0x08`) with `Action = 6` (`PrioritySpeakerOn`) or `Action = 7` (`PrioritySpeakerOff`), `TargetUserID`, `TargetRoomID = 0`.
-- Requires **`MuteOthers`** (`0x04`). Allowed on self (`actorID == targetID`) or on other users where `actorPriority >= targetPriority`.
+- Requires **`MuteOthers`** (`0x04`). Allowed on self (`actorID == targetID`) or on other users where `actorPriority >= targetPriority`. On success, broadcasts `CMD_USER_STATE` (`Updated`) and system chat event `PrioritySpeakerChanged`.
 - Scoped to the current room session and automatically cleared (`false`) upon voluntary room switch (`CMD_ROOM_JOIN`), forced move (`MoveRoom` / room deletion), or disconnect/timeout.
 
 **Nickname Ownership & In-Session Nickname Changes:**
@@ -268,7 +305,7 @@ Including `SenderUserID` in the `Voice` nonce prevents nonce reuse across simult
 - Normalized form uses Unicode `trim` + `lowercase`.
 - Each normalized nickname belongs exclusively to a single user identity (Ed25519 public key). One key may claim **at most 5 distinct normalized nicknames** (reusing or changing casing of an already-claimed nickname does not consume a new slot).
 - Claimed by another key → `NicknameTaken (13)`; limit exceeded → `NicknameLimitReached (14)`.
-- Enforced both in `ClientHello` (atomically within the invite-consumption transaction in `invite_only` mode so failed attempts never burn invites) and in `CMD_USER_STATE` (`UpdateMask bit 3`).
+- Enforced both in `ClientHello` (atomically within the invite-consumption transaction in `invite_only` mode so failed attempts never burn invites) and in `CMD_USER_STATE` (`UpdateMask bit 3`, which also broadcasts `UserNickChanged` on success).
 
 **Permission Bitmask (`Permissions`, `uint64` BE):**
 `0x01 = Speak`, `0x02 = CreateTempRoom`, `0x04 = MuteOthers`, `0x08 = MoveUsers`, `0x10 = KickBan`, `0x20 = IssueInvite`, `0x40 = ManageRooms`.

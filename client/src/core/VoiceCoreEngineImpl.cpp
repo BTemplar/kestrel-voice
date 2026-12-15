@@ -5,8 +5,18 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <string_view>
 
 namespace kvp {
+
+#ifdef KVP_PROTOCOL_VERSION
+static_assert(std::string_view(kProtocolVersion) == KVP_PROTOCOL_VERSION,
+              "kProtocolVersion in VoiceCoreEngine.h must match KVP_PROTOCOL_VERSION");
+#endif
+#ifdef KVP_CORE_VERSION
+static_assert(std::string_view(kCoreVersion) == KVP_CORE_VERSION,
+              "kCoreVersion in VoiceCoreEngine.h must match KVP_CORE_VERSION");
+#endif
 
 std::unique_ptr<IVoiceCoreEngine> createVoiceCoreEngine() {
     return std::make_unique<core::VoiceCoreEngineImpl>();
@@ -370,6 +380,9 @@ bool VoiceCoreEngineImpl::initialize(const std::string& configDirPath) {
         }
         notifyListener([&copy](IVoiceCoreListener& l) { l.onRoomListUpdated(copy); });
     };
+    cbs.onChatMessage = [this](const ChatMessage& msg) {
+        notifyListener([&msg](IVoiceCoreListener& l) { l.onChatMessage(msg); });
+    };
     cbs.onInviteCreated = [this](const std::string& url) {
         notifyListener([&url](IVoiceCoreListener& l) { l.onInviteCreated(url); });
     };
@@ -564,6 +577,22 @@ void VoiceCoreEngineImpl::createTempRoom(const std::string& name, uint32_t paren
 void VoiceCoreEngineImpl::deleteRoom(uint32_t roomId) {
     if (session_) {
         session_->deleteRoom(roomId);
+    }
+}
+
+void VoiceCoreEngineImpl::sendChatMessage(const std::string& text) {
+    std::string errReason;
+    const auto validation = net::validateChatMessageText(text, &errReason);
+    if (validation != net::ChatValidationResult::Valid) {
+        if (validation != net::ChatValidationResult::EmptyOrWhitespace) {
+            notifyListener([&errReason](IVoiceCoreListener& l) {
+                l.onError(ErrorCode::InternalError, errReason);
+            });
+        }
+        return;
+    }
+    if (session_) {
+        session_->sendChatMessage(text);
     }
 }
 

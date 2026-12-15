@@ -33,6 +33,12 @@ const (
 	dropLogMaxElapsed        = int64(60 * time.Second)
 )
 
+type leaveReason struct {
+	eventType byte
+	actorNick string
+	timedOut  bool
+}
+
 type dropLogLimiter struct {
 	mu          sync.Mutex
 	initialized bool
@@ -83,6 +89,57 @@ func (l *dropLogLimiter) allow(now time.Time) (bool, uint64) {
 	}
 	l.suppressed++
 	return false, 0
+}
+
+// chatRateLimiter implements a token-bucket rate limiter per UserID:
+// burst=5 messages, refill=1 message per 1000ms.
+type chatRateLimiter struct {
+	mu          sync.Mutex
+	initialized bool
+	tokens      int64
+	lastNano    int64
+	maxTokens   int64
+	intervalNs  int64
+}
+
+func newChatRateLimiter() *chatRateLimiter {
+	intervalNs := proto.ChatRateLimitIntervalMs * int64(time.Millisecond)
+	return &chatRateLimiter{
+		maxTokens:  int64(proto.ChatRateLimitBurst) * intervalNs,
+		intervalNs: intervalNs,
+	}
+}
+
+func (l *chatRateLimiter) allow(now time.Time) bool {
+	nowNano := now.UnixNano()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.intervalNs <= 0 || l.maxTokens <= 0 {
+		l.intervalNs = proto.ChatRateLimitIntervalMs * int64(time.Millisecond)
+		l.maxTokens = int64(proto.ChatRateLimitBurst) * l.intervalNs
+	}
+	if !l.initialized {
+		l.initialized = true
+		l.lastNano = nowNano
+		l.tokens = l.maxTokens
+	} else if nowNano > l.lastNano {
+		elapsed := nowNano - l.lastNano
+		if elapsed > l.maxTokens {
+			elapsed = l.maxTokens
+		}
+		l.tokens += elapsed
+		if l.tokens > l.maxTokens {
+			l.tokens = l.maxTokens
+		}
+		l.lastNano = nowNano
+	}
+
+	if l.tokens >= l.intervalNs {
+		l.tokens -= l.intervalNs
+		return true
+	}
+	return false
 }
 
 type Config struct {
@@ -160,10 +217,11 @@ type Server struct {
 	log     *log.Logger
 	dropLog dropLogLimiter
 
-	mu       sync.RWMutex
-	sessions map[uint32]*Session
-	byUserID map[uint32]*Session
-	byPubKey map[[32]byte]*Session
+	mu           sync.RWMutex
+	sessions     map[uint32]*Session
+	byUserID     map[uint32]*Session
+	byPubKey     map[[32]byte]*Session
+	chatLimiters map[uint32]*chatRateLimiter
 }
 
 func New(cfg Config, st *store.Store) (*Server, error) {
@@ -222,16 +280,17 @@ func New(cfg Config, st *store.Store) (*Server, error) {
 
 	kMask := proto.DeriveHeaderMaskKey(cfg.StaticPub)
 	s := &Server{
-		cfg:      cfg,
-		store:    st,
-		rooms:    rm,
-		pool:     media.NewPacketPool(),
-		kMask:    kMask,
-		log:      cfg.Logger,
-		dropLog:  newDropLogLimiter(defaultDropLogBurst, defaultDropLogRatePerSec),
-		sessions: make(map[uint32]*Session),
-		byUserID: make(map[uint32]*Session),
-		byPubKey: make(map[[32]byte]*Session),
+		cfg:          cfg,
+		store:        st,
+		rooms:        rm,
+		pool:         media.NewPacketPool(),
+		kMask:        kMask,
+		log:          cfg.Logger,
+		dropLog:      newDropLogLimiter(defaultDropLogBurst, defaultDropLogRatePerSec),
+		sessions:     make(map[uint32]*Session),
+		byUserID:     make(map[uint32]*Session),
+		byPubKey:     make(map[[32]byte]*Session),
+		chatLimiters: make(map[uint32]*chatRateLimiter),
 	}
 
 	conn, err := netutil.ListenUDPWithDSCP(cfg.ListenAddr)
@@ -277,6 +336,22 @@ func (s *Server) Close() error {
 		return s.conn.Close()
 	}
 	return nil
+}
+
+func (s *Server) allowChatMessage(userID uint32, now time.Time) bool {
+	s.mu.RLock()
+	lim, ok := s.chatLimiters[userID]
+	s.mu.RUnlock()
+	if !ok {
+		s.mu.Lock()
+		lim, ok = s.chatLimiters[userID]
+		if !ok {
+			lim = newChatRateLimiter()
+			s.chatLimiters[userID] = lim
+		}
+		s.mu.Unlock()
+	}
+	return lim.allow(now)
 }
 
 func (s *Server) logHandshakeDrop(now time.Time, format string, args ...any) {
@@ -613,7 +688,7 @@ func (s *Server) handleClientHello(pkt []byte, src netip.AddrPort, now time.Time
 
 	keyEpoch, roomKey, err := s.rooms.AssignInitialRoom(user.ID, 1)
 	if err != nil {
-		s.removeSession(sess, nowMs, false)
+		s.removeSession(sess, nowMs, false, leaveReason{})
 		s.logHandshakeDrop(now, "handshake drop from %s: AssignInitialRoom failed: %v", src, err)
 		return
 	}
@@ -629,7 +704,7 @@ func (s *Server) handleClientHello(pkt []byte, src netip.AddrPort, now time.Time
 		ServerTimeMs:    uint64(nowMs),
 	})
 	if err != nil {
-		s.removeSession(sess, nowMs, false)
+		s.removeSession(sess, nowMs, false, leaveReason{})
 		s.logHandshakeDrop(now, "handshake drop from %s: EncodeServerHello failed: %v", src, err)
 		return
 	}
@@ -650,6 +725,22 @@ func (s *Server) handleClientHello(pkt []byte, src netip.AddrPort, now time.Time
 	sess.mu.Unlock()
 	joinedPayload := proto.EncodeUserStateEvent(proto.UserEventJoined, rec)
 	s.broadcastExcept(sess.SessionID, proto.CmdUserState, joinedPayload, nowMs)
+
+	// [CR-005] / [CR-006] Structured system chat event USER_JOINED to all active sessions in AssignedRoomID (1).
+	roomName := "Lobby"
+	if r, ok := s.rooms.GetRoom(1); ok && r.Name != "" {
+		roomName = r.Name
+	}
+	s.sendSystemChatRoom(
+		1,
+		fmt.Sprintf("%s joined %s", user.Nickname, roomName),
+		proto.SystemEventData{
+			EventType:  proto.SystemEventUserJoined,
+			TargetNick: user.Nickname,
+			RoomName:   roomName,
+		},
+		nowMs,
+	)
 }
 
 func (s *Server) sendRejectedServerHello(ch *proto.ClientHelloPacket, src netip.AddrPort, nowMs int64, errCode uint16, reason string) {
@@ -766,10 +857,22 @@ func (s *Server) authenticateClient(ch *proto.ClientHelloPacket, nowUnix int64) 
 func (s *Server) closeReplacedSession(oldSess *Session, newSessionID uint32, nowMs int64) {
 	s.relay.RemovePeer(oldSess.SessionID)
 	// Remove from room and rekey remaining members before new session joins.
+	// Note [CR-005]/[CR-006]: USER_LEFT system chat event is NOT emitted on SessionReplaced.
 	if leaveRes, _ := s.rooms.RemoveUser(oldSess.UserID); leaveRes != nil {
 		if leaveRes.RoomDeleted {
 			s.relay.DeleteRoom(leaveRes.RoomID)
 			s.broadcastRoomListExcept(newSessionID, nowMs)
+			s.sendSystemChatAllExcept(
+				newSessionID,
+				leaveRes.RoomID,
+				fmt.Sprintf("Room %q deleted", leaveRes.RoomName),
+				proto.SystemEventData{
+					EventType: proto.SystemEventRoomDeleted,
+					Flag:      false,
+					RoomName:  leaveRes.RoomName,
+				},
+				nowMs,
+			)
 		} else if leaveRes.Rekey != nil {
 			s.sendRekeyNotice(leaveRes.Rekey, nowMs)
 		}
@@ -869,6 +972,26 @@ func (s *Server) dispatchControlCmd(sess *Session, cmd arq.DeliveredCmd, now tim
 		s.enqueueAndSend(sess, proto.CmdRoomCreate, rec.MarshalBinary(), nowMs)
 		s.broadcastRoomList(nowMs)
 
+		sess.mu.Lock()
+		creatorNick := sess.nickname
+		sess.mu.Unlock()
+
+		roomType := "temporary"
+		if rec.IsPermanent {
+			roomType = "permanent"
+		}
+		s.sendSystemChatAll(
+			rec.RoomID,
+			fmt.Sprintf("Created %s room %q", roomType, rec.Name),
+			proto.SystemEventData{
+				EventType: proto.SystemEventRoomCreated,
+				Flag:      rec.IsPermanent,
+				ActorNick: creatorNick,
+				RoomName:  rec.Name,
+			},
+			nowMs,
+		)
+
 	case proto.CmdRoomDelete:
 		roomID, err := proto.DecodeRoomDelete(cmd.CmdPayload)
 		if err != nil {
@@ -885,6 +1008,10 @@ func (s *Server) dispatchControlCmd(sess *Session, cmd arq.DeliveredCmd, now tim
 			return
 		}
 
+		sess.mu.Lock()
+		actorNick := sess.nickname
+		sess.mu.Unlock()
+
 		s.mu.RLock()
 		movedSessions := make([]*Session, 0, len(delRes.MovedUserIDs))
 		for _, uid := range delRes.MovedUserIDs {
@@ -894,13 +1021,19 @@ func (s *Server) dispatchControlCmd(sess *Session, cmd arq.DeliveredCmd, now tim
 		}
 		s.mu.RUnlock()
 
-		activeMoved := make([]*Session, 0, len(movedSessions))
+		type movedInfo struct {
+			sess *Session
+			nick string
+		}
+		activeMoved := make([]movedInfo, 0, len(movedSessions))
 		priorityCleared := make([]proto.UserRecord, 0)
 		for _, targetSess := range movedSessions {
 			targetSess.mu.Lock()
 			closed := targetSess.closed
+			var nick string
 			if !closed {
 				targetSess.roomID = delRes.DefaultRoomID
+				nick = targetSess.nickname
 				if targetSess.isPrioritySpeaker {
 					targetSess.isPrioritySpeaker = false
 					priorityCleared = append(priorityCleared, targetSess.userRecordLocked())
@@ -909,23 +1042,52 @@ func (s *Server) dispatchControlCmd(sess *Session, cmd arq.DeliveredCmd, now tim
 			targetSess.mu.Unlock()
 			if !closed {
 				s.relay.MovePeerRoom(targetSess.SessionID, delRes.DefaultRoomID)
-				activeMoved = append(activeMoved, targetSess)
+				activeMoved = append(activeMoved, movedInfo{sess: targetSess, nick: nick})
 			}
 		}
 		s.relay.DeleteRoom(delRes.DeletedRoomID)
 
 		rekeyPayload := proto.EncodeRoomRekey(delRes.DefaultRoomID, delRes.DefaultKeyEpoch, delRes.DefaultRoomKey)
-		for _, targetSess := range activeMoved {
-			s.enqueueAndSend(targetSess, proto.CmdRoomRekey, rekeyPayload, nowMs)
+		for _, moved := range activeMoved {
+			s.enqueueAndSend(moved.sess, proto.CmdRoomRekey, rekeyPayload, nowMs)
 		}
-		for _, targetSess := range activeMoved {
-			s.broadcastAll(proto.CmdRoomJoin, proto.EncodeRoomJoinS2C(targetSess.UserID, delRes.DefaultRoomID), nowMs)
+		for _, moved := range activeMoved {
+			s.broadcastAll(proto.CmdRoomJoin, proto.EncodeRoomJoinS2C(moved.sess.UserID, delRes.DefaultRoomID), nowMs)
 		}
 		for _, rec := range priorityCleared {
 			s.broadcastAll(proto.CmdUserState, proto.EncodeUserStateEvent(proto.UserEventUpdated, rec), nowMs)
 		}
 		s.broadcastRoomList(nowMs)
 		s.broadcastAll(proto.CmdRoomDelete, proto.EncodeRoomDelete(delRes.DeletedRoomID), nowMs)
+
+		for _, moved := range activeMoved {
+			if delRes.DeletedRoomID != delRes.DefaultRoomID {
+				s.sendSystemChatRoom(
+					delRes.DefaultRoomID,
+					fmt.Sprintf("%s moved to %s (room %q deleted)", moved.nick, delRes.DefaultRoomName, delRes.DeletedRoomName),
+					proto.SystemEventData{
+						EventType:    proto.SystemEventUserMovedRoom,
+						Flag:         true,
+						ActorNick:    actorNick,
+						TargetNick:   moved.nick,
+						FromRoomName: delRes.DeletedRoomName,
+						ToRoomName:   delRes.DefaultRoomName,
+					},
+					nowMs,
+				)
+			}
+		}
+		s.sendSystemChatAll(
+			delRes.DeletedRoomID,
+			fmt.Sprintf("Room %q deleted", delRes.DeletedRoomName),
+			proto.SystemEventData{
+				EventType: proto.SystemEventRoomDeleted,
+				Flag:      true,
+				ActorNick: actorNick,
+				RoomName:  delRes.DeletedRoomName,
+			},
+			nowMs,
+		)
 
 	case proto.CmdUserState:
 		if len(cmd.CmdPayload) < 3 {
@@ -963,6 +1125,8 @@ func (s *Server) dispatchControlCmd(sess *Session, cmd arq.DeliveredCmd, now tim
 			sess.mu.Unlock()
 			return
 		}
+		oldNick := sess.nickname
+		roomID := sess.roomID
 		if updateMask&proto.UpdateMaskSelfMuted != 0 {
 			sess.isSelfMuted = stateFlags&proto.StateFlagSelfMuted != 0
 		}
@@ -980,6 +1144,18 @@ func (s *Server) dispatchControlCmd(sess *Session, cmd arq.DeliveredCmd, now tim
 		sess.mu.Unlock()
 
 		s.broadcastAll(proto.CmdUserState, proto.EncodeUserStateEvent(proto.UserEventUpdated, rec), nowMs)
+		if updateMask&proto.UpdateMaskNickname != 0 && oldNick != displayNick {
+			s.sendSystemChatRoom(
+				roomID,
+				fmt.Sprintf("%s changed nickname to %s", oldNick, displayNick),
+				proto.SystemEventData{
+					EventType:  proto.SystemEventUserNickChanged,
+					ActorNick:  oldNick,
+					TargetNick: displayNick,
+				},
+				nowMs,
+			)
+		}
 
 	case proto.CmdTelemetry:
 		if len(cmd.CmdPayload) != 10 {
@@ -1021,11 +1197,56 @@ func (s *Server) dispatchControlCmd(sess *Session, cmd arq.DeliveredCmd, now tim
 		s.enqueueAndSend(sess, proto.CmdInviteCreate, proto.EncodeInviteCreateS2C(url), nowMs)
 
 	case proto.CmdDisconnect:
-		s.removeSession(sess, nowMs, true)
+		s.removeSession(sess, nowMs, true, leaveReason{eventType: proto.SystemEventUserLeft})
+
+	case proto.CmdChatMessage:
+		text, err := proto.DecodeChatMessageC2S(cmd.CmdPayload)
+		if err != nil {
+			s.enqueueAndSend(sess, proto.CmdError, proto.EncodeCmdError(proto.ErrInternalError, "invalid or oversized chat message"), nowMs)
+			return
+		}
+		if err := proto.ValidateChatMessageText(text); err != nil {
+			s.enqueueAndSend(sess, proto.CmdError, proto.EncodeCmdError(proto.ErrInternalError, "invalid or oversized chat message"), nowMs)
+			return
+		}
+		if !s.allowChatMessage(sess.UserID, now) {
+			s.enqueueAndSend(sess, proto.CmdError, proto.EncodeCmdError(proto.ErrInternalError, "chat rate limit exceeded"), nowMs)
+			return
+		}
+
+		sess.mu.Lock()
+		if sess.closed {
+			sess.mu.Unlock()
+			return
+		}
+		roomID := sess.roomID
+		nick := sess.nickname
+		sess.mu.Unlock()
+
+		msgPayload, err := proto.EncodeChatMessageS2C(proto.ChatMessage{
+			Flags:        0,
+			RoomID:       roomID,
+			SenderUserID: sess.UserID,
+			TimestampMs:  uint64(nowMs),
+			Nickname:     nick,
+			Text:         text,
+		})
+		if err != nil {
+			s.enqueueAndSend(sess, proto.CmdError, proto.EncodeCmdError(proto.ErrInternalError, "invalid or oversized chat message"), nowMs)
+			return
+		}
+		s.broadcastRoom(roomID, proto.CmdChatMessage, msgPayload, nowMs)
 	}
 }
 
 func (s *Server) moveUserToRoom(actor *Session, target *Session, targetRoomID uint32, bypassLimits bool, nowMs int64) {
+	var actorNick string
+	if actor != nil && actor != target {
+		actor.mu.Lock()
+		actorNick = actor.nickname
+		actor.mu.Unlock()
+	}
+
 	res, err := s.rooms.JoinRoom(target.UserID, targetRoomID, target.RolePriority, bypassLimits)
 	if err != nil {
 		code := proto.ErrInternalError
@@ -1046,6 +1267,7 @@ func (s *Server) moveUserToRoom(actor *Session, target *Session, targetRoomID ui
 
 	target.mu.Lock()
 	wasPriority := target.isPrioritySpeaker
+	nick := target.nickname
 	target.roomID = targetRoomID
 	target.isPrioritySpeaker = false
 	var updatedRec proto.UserRecord
@@ -1065,9 +1287,49 @@ func (s *Server) moveUserToRoom(actor *Session, target *Session, targetRoomID ui
 	if res.OldRoomRekey != nil {
 		s.sendRekeyNotice(res.OldRoomRekey, nowMs)
 	}
+	if res.OldRoomID != 0 && res.OldRoomID != res.NewRoomID && !res.OldRoomDeleted {
+		s.sendSystemChatRoom(
+			res.OldRoomID,
+			fmt.Sprintf("%s moved to %s", nick, res.NewRoomName),
+			proto.SystemEventData{
+				EventType:    proto.SystemEventUserMovedRoom,
+				Flag:         false,
+				ActorNick:    actorNick,
+				TargetNick:   nick,
+				FromRoomName: res.OldRoomName,
+				ToRoomName:   res.NewRoomName,
+			},
+			nowMs,
+		)
+	}
+	if res.OldRoomID != res.NewRoomID {
+		s.sendSystemChatRoom(
+			res.NewRoomID,
+			fmt.Sprintf("%s joined %s from %s", nick, res.NewRoomName, res.OldRoomName),
+			proto.SystemEventData{
+				EventType:    proto.SystemEventUserMovedRoom,
+				Flag:         true,
+				ActorNick:    actorNick,
+				TargetNick:   nick,
+				FromRoomName: res.OldRoomName,
+				ToRoomName:   res.NewRoomName,
+			},
+			nowMs,
+		)
+	}
 	if res.OldRoomDeleted {
 		s.relay.DeleteRoom(res.OldRoomID)
 		s.broadcastRoomList(nowMs)
+		s.sendSystemChatAll(
+			res.OldRoomID,
+			fmt.Sprintf("Room %q deleted", res.OldRoomName),
+			proto.SystemEventData{
+				EventType: proto.SystemEventRoomDeleted,
+				Flag:      false,
+				RoomName:  res.OldRoomName,
+			},
+			nowMs,
+		)
 	}
 }
 
@@ -1103,12 +1365,19 @@ func (s *Server) handleModAction(actor *Session, payload []byte, nowMs int64) {
 		return
 	}
 
+	actor.mu.Lock()
+	actorNick := actor.nickname
+	actor.mu.Unlock()
+
 	switch action {
 	case proto.ModActionKick:
 		if targetSess == nil {
 			return
 		}
-		s.kickSession(targetSess, proto.ErrPermissionDenied, reason, nowMs)
+		s.kickSession(targetSess, proto.ErrPermissionDenied, reason, leaveReason{
+			eventType: proto.SystemEventUserKicked,
+			actorNick: actorNick,
+		}, nowMs)
 
 	case proto.ModActionBan:
 		if err := s.store.BanUser(targetUserID, reason); err != nil {
@@ -1116,7 +1385,10 @@ func (s *Server) handleModAction(actor *Session, payload []byte, nowMs int64) {
 			return
 		}
 		if targetSess != nil {
-			s.kickSession(targetSess, proto.ErrUserBanned, reason, nowMs)
+			s.kickSession(targetSess, proto.ErrUserBanned, reason, leaveReason{
+				eventType: proto.SystemEventUserBanned,
+				actorNick: actorNick,
+			}, nowMs)
 		}
 
 	case proto.ModActionServerMute, proto.ModActionServerUnmute:
@@ -1153,13 +1425,31 @@ func (s *Server) handleModAction(actor *Session, payload []byte, nowMs int64) {
 			return
 		}
 		targetSess.isPrioritySpeaker = enabled
+		targetRoomID := targetSess.roomID
+		targetNick := targetSess.nickname
 		rec := targetSess.userRecordLocked()
 		targetSess.mu.Unlock()
 		s.broadcastAll(proto.CmdUserState, proto.EncodeUserStateEvent(proto.UserEventUpdated, rec), nowMs)
+
+		sysText := fmt.Sprintf("%s is now Priority Speaker", targetNick)
+		if !enabled {
+			sysText = fmt.Sprintf("%s is no longer Priority Speaker", targetNick)
+		}
+		s.sendSystemChatRoom(
+			targetRoomID,
+			sysText,
+			proto.SystemEventData{
+				EventType:  proto.SystemEventPrioritySpeakerChanged,
+				Flag:       enabled,
+				ActorNick:  actorNick,
+				TargetNick: targetNick,
+			},
+			nowMs,
+		)
 	}
 }
 
-func (s *Server) kickSession(target *Session, errCode uint16, reason string, nowMs int64) {
+func (s *Server) kickSession(target *Session, errCode uint16, reason string, lr leaveReason, nowMs int64) {
 	target.mu.Lock()
 	if target.closed {
 		target.mu.Unlock()
@@ -1174,7 +1464,7 @@ func (s *Server) kickSession(target *Session, errCode uint16, reason string, now
 			s.sendRawPacket(pkt, addr)
 		}
 	}
-	s.removeSession(target, nowMs, true)
+	s.removeSession(target, nowMs, true, lr)
 }
 
 func (s *Server) handleRoamPing(pkt []byte, src netip.AddrPort, now time.Time) {
@@ -1272,13 +1562,19 @@ func (s *Server) onTick(now time.Time) {
 			lastRecv = relayRecv
 		}
 		if nowMs-lastRecv >= ghostMs {
-			s.removeSession(sess, nowMs, true)
+			s.removeSession(sess, nowMs, true, leaveReason{
+				eventType: proto.SystemEventUserLeft,
+				timedOut:  true,
+			})
 			continue
 		}
 
 		timedOut, frames := sess.arq.PollRetransmit(nowMs)
 		if timedOut {
-			s.kickSession(sess, proto.ErrNetworkTimeout, "control ack timeout", nowMs)
+			s.kickSession(sess, proto.ErrNetworkTimeout, "control ack timeout", leaveReason{
+				eventType: proto.SystemEventUserLeft,
+				timedOut:  true,
+			}, nowMs)
 			continue
 		}
 		if len(frames) > 0 {
@@ -1287,7 +1583,7 @@ func (s *Server) onTick(now time.Time) {
 	}
 }
 
-func (s *Server) removeSession(sess *Session, nowMs int64, notify bool) {
+func (s *Server) removeSession(sess *Session, nowMs int64, notify bool, lr leaveReason) {
 	s.mu.Lock()
 	cur, ok := s.sessions[sess.SessionID]
 	if !ok || cur != sess {
@@ -1306,11 +1602,13 @@ func (s *Server) removeSession(sess *Session, nowMs int64, notify bool) {
 	sess.mu.Lock()
 	sess.isPrioritySpeaker = false
 	sess.closed = true
+	nick := sess.nickname
 	sess.mu.Unlock()
 
 	s.relay.RemovePeer(sess.SessionID)
 
-	if leaveRes, _ := s.rooms.RemoveUser(sess.UserID); leaveRes != nil {
+	leaveRes, _ := s.rooms.RemoveUser(sess.UserID)
+	if leaveRes != nil {
 		if leaveRes.RoomDeleted {
 			s.relay.DeleteRoom(leaveRes.RoomID)
 			if notify {
@@ -1324,6 +1622,63 @@ func (s *Server) removeSession(sess *Session, nowMs int64, notify bool) {
 	if notify {
 		leftPayload := proto.EncodeUserStateEvent(proto.UserEventLeft, proto.UserRecord{UserID: sess.UserID})
 		s.broadcastAll(proto.CmdUserState, leftPayload, nowMs)
+		if leaveRes != nil {
+			if leaveRes.RoomDeleted {
+				s.sendSystemChatAll(
+					leaveRes.RoomID,
+					fmt.Sprintf("Room %q deleted", leaveRes.RoomName),
+					proto.SystemEventData{
+						EventType: proto.SystemEventRoomDeleted,
+						Flag:      false,
+						RoomName:  leaveRes.RoomName,
+					},
+					nowMs,
+				)
+			} else {
+				switch lr.eventType {
+				case proto.SystemEventUserKicked:
+					s.sendSystemChatRoom(
+						leaveRes.RoomID,
+						fmt.Sprintf("%s was kicked from %s by %s", nick, leaveRes.RoomName, lr.actorNick),
+						proto.SystemEventData{
+							EventType:  proto.SystemEventUserKicked,
+							ActorNick:  lr.actorNick,
+							TargetNick: nick,
+							RoomName:   leaveRes.RoomName,
+						},
+						nowMs,
+					)
+				case proto.SystemEventUserBanned:
+					s.sendSystemChatRoom(
+						leaveRes.RoomID,
+						fmt.Sprintf("%s was banned from %s by %s", nick, leaveRes.RoomName, lr.actorNick),
+						proto.SystemEventData{
+							EventType:  proto.SystemEventUserBanned,
+							ActorNick:  lr.actorNick,
+							TargetNick: nick,
+							RoomName:   leaveRes.RoomName,
+						},
+						nowMs,
+					)
+				default:
+					text := fmt.Sprintf("%s left %s", nick, leaveRes.RoomName)
+					if lr.timedOut {
+						text = fmt.Sprintf("%s left %s (timed out)", nick, leaveRes.RoomName)
+					}
+					s.sendSystemChatRoom(
+						leaveRes.RoomID,
+						text,
+						proto.SystemEventData{
+							EventType:  proto.SystemEventUserLeft,
+							Flag:       lr.timedOut,
+							TargetNick: nick,
+							RoomName:   leaveRes.RoomName,
+						},
+						nowMs,
+					)
+				}
+			}
+		}
 	}
 }
 
@@ -1375,6 +1730,64 @@ func (s *Server) broadcastRoomListExcept(excludeSessionID uint32, nowMs int64) {
 	for _, chunk := range proto.ChunkRoomList(s.rooms.SnapshotRooms()) {
 		s.broadcastExcept(excludeSessionID, proto.CmdRoomList, chunk, nowMs)
 	}
+}
+
+func (s *Server) broadcastRoom(roomID uint32, cmdType byte, payload []byte, nowMs int64) {
+	s.mu.RLock()
+	candidates := make([]*Session, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		candidates = append(candidates, sess)
+	}
+	s.mu.RUnlock()
+
+	for _, sess := range candidates {
+		sess.mu.Lock()
+		inRoom := !sess.closed && sess.roomID == roomID
+		sess.mu.Unlock()
+		if inRoom {
+			s.enqueueAndSend(sess, cmdType, payload, nowMs)
+		}
+	}
+}
+
+func buildSystemChatPayload(roomID uint32, text string, evt proto.SystemEventData, nowMs int64) ([]byte, error) {
+	flags := byte(proto.ChatFlagSystem)
+	if evt.EventType != proto.SystemEventNone {
+		flags |= proto.ChatFlagHasSystemData
+	}
+	return proto.EncodeChatMessageS2C(proto.ChatMessage{
+		Flags:        flags,
+		RoomID:       roomID,
+		SenderUserID: 0,
+		TimestampMs:  uint64(nowMs),
+		Nickname:     "",
+		Text:         text,
+		SystemEvent:  evt,
+	})
+}
+
+func (s *Server) sendSystemChatRoom(roomID uint32, text string, evt proto.SystemEventData, nowMs int64) {
+	payload, err := buildSystemChatPayload(roomID, text, evt, nowMs)
+	if err != nil {
+		return
+	}
+	s.broadcastRoom(roomID, proto.CmdChatMessage, payload, nowMs)
+}
+
+func (s *Server) sendSystemChatAll(roomID uint32, text string, evt proto.SystemEventData, nowMs int64) {
+	payload, err := buildSystemChatPayload(roomID, text, evt, nowMs)
+	if err != nil {
+		return
+	}
+	s.broadcastAll(proto.CmdChatMessage, payload, nowMs)
+}
+
+func (s *Server) sendSystemChatAllExcept(excludeSessionID uint32, roomID uint32, text string, evt proto.SystemEventData, nowMs int64) {
+	payload, err := buildSystemChatPayload(roomID, text, evt, nowMs)
+	if err != nil {
+		return
+	}
+	s.broadcastExcept(excludeSessionID, proto.CmdChatMessage, payload, nowMs)
 }
 
 func (s *Server) broadcastAll(cmdType byte, payload []byte, nowMs int64) {

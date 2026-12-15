@@ -29,7 +29,9 @@ type ControlVector struct {
 }
 
 type vectorsFile struct {
-	ProtocolVersion int `json:"protocol_version"`
+	ProtocolVersion int    `json:"protocol_version"`
+	ProtocolSemver  string `json:"protocol_semver"`
+	ClientVersion   string `json:"client_version"`
 	Keys            struct {
 		ClientEd25519SeedHex         string `json:"client_ed25519_seed_hex"`
 		ClientEd25519PubHex          string `json:"client_ed25519_pub_hex"`
@@ -118,16 +120,20 @@ type vectorsFile struct {
 		PacketHex       string `json:"packet_hex"`
 		MaskedPacketHex string `json:"masked_packet_hex"`
 	} `json:"server_hello"`
-	ControlC2S                   ControlVector `json:"control_c2s"`
-	ControlS2C                   ControlVector `json:"control_s2c"`
-	ControlRoomCreateC2S         ControlVector `json:"control_room_create_c2s"`
-	ControlRoomDeleteC2S         ControlVector `json:"control_room_delete_c2s"`
-	ControlRoomDeleteS2C         ControlVector `json:"control_room_delete_s2c"`
-	ControlModPrioritySpeakerC2S ControlVector `json:"control_mod_priority_speaker_c2s"`
-	ControlUserStatePriorityS2C  ControlVector `json:"control_user_state_priority_s2c"`
-	ControlUserNicknameC2S       ControlVector `json:"control_user_nickname_c2s"`
-	ControlErrorNicknameTakenS2C ControlVector `json:"control_error_nickname_taken_s2c"`
-	RoamPing                     struct {
+	ControlC2S                      ControlVector `json:"control_c2s"`
+	ControlS2C                      ControlVector `json:"control_s2c"`
+	ControlRoomCreateC2S            ControlVector `json:"control_room_create_c2s"`
+	ControlRoomDeleteC2S            ControlVector `json:"control_room_delete_c2s"`
+	ControlRoomDeleteS2C            ControlVector `json:"control_room_delete_s2c"`
+	ControlModPrioritySpeakerC2S    ControlVector `json:"control_mod_priority_speaker_c2s"`
+	ControlUserStatePriorityS2C     ControlVector `json:"control_user_state_priority_s2c"`
+	ControlUserNicknameC2S          ControlVector `json:"control_user_nickname_c2s"`
+	ControlErrorNicknameTakenS2C    ControlVector `json:"control_error_nickname_taken_s2c"`
+	ControlChatMessageC2S           ControlVector `json:"control_chat_message_c2s"`
+	ControlChatMessageS2C           ControlVector `json:"control_chat_message_s2c"`
+	ControlChatSystemEventS2C       ControlVector `json:"control_chat_system_event_s2c"`
+	ControlChatSystemStructuredS2C  ControlVector `json:"control_chat_system_structured_s2c"`
+	RoamPing                        struct {
 		Type            byte   `json:"type"`
 		SessionID       uint32 `json:"session_id"`
 		WireSeq         uint64 `json:"wire_seq"`
@@ -258,6 +264,9 @@ func TestProtocolVectorsByteForByte(t *testing.T) {
 	var v vectorsFile
 	if err := json.Unmarshal(raw, &v); err != nil {
 		t.Fatalf("unmarshal vectors.json: %v", err)
+	}
+	if v.ClientVersion != ClientVersion || v.ProtocolSemver != ProtocolVersionStr {
+		t.Fatalf("version mismatch: got client=%q protocol_semver=%q, want client=%q protocol_semver=%q", v.ClientVersion, v.ProtocolSemver, ClientVersion, ProtocolVersionStr)
 	}
 
 	// 1. Keys
@@ -456,7 +465,7 @@ func TestProtocolVectorsByteForByte(t *testing.T) {
 		t.Fatalf("DecodeServerHello mismatch: err=%v", err)
 	}
 
-	// 8. Control C2S, S2C, CR-002 RoomCreate/RoomDelete, and CR-003 PrioritySpeaker/Nickname vectors
+	// 8. Control C2S, S2C, CR-002..CR-006 vectors
 	verifyControlVector(t, "control_c2s", kC2S, kMask, DirC2S, v.ControlC2S)
 	verifyControlVector(t, "control_s2c", kS2C, kMask, DirS2C, v.ControlS2C)
 
@@ -540,6 +549,74 @@ func TestProtocolVectorsByteForByte(t *testing.T) {
 	reencodedErrNick := EncodeCmdError(ErrNicknameTaken, "nickname already claimed")
 	if hex.EncodeToString(reencodedErrNick) != v.ControlErrorNicknameTakenS2C.CmdPayloadHex {
 		t.Fatalf("EncodeCmdError nickname taken mismatch: got %x want %s", reencodedErrNick, v.ControlErrorNicknameTakenS2C.CmdPayloadHex)
+	}
+
+	// [CR-005] & [CR-006] Chat vectors
+	chatC2SFrame := verifyControlVector(t, "control_chat_message_c2s", kC2S, kMask, DirC2S, v.ControlChatMessageC2S)
+	if chatC2SFrame.CmdType != CmdChatMessage {
+		t.Fatalf("expected CmdChatMessage, got 0x%02x", chatC2SFrame.CmdType)
+	}
+	chatText, err := DecodeChatMessageC2S(chatC2SFrame.CmdPayload)
+	if err != nil || chatText != "Привет, Alpha squad!" {
+		t.Fatalf("DecodeChatMessageC2S mismatch: text=%q err=%v", chatText, err)
+	}
+	if err := ValidateChatMessageText(chatText); err != nil {
+		t.Fatalf("ValidateChatMessageText failed on vector text: %v", err)
+	}
+	reencodedChatC2S, err := EncodeChatMessageC2S(chatText)
+	if err != nil || hex.EncodeToString(reencodedChatC2S) != v.ControlChatMessageC2S.CmdPayloadHex {
+		t.Fatalf("EncodeChatMessageC2S mismatch: got %x want %s err=%v", reencodedChatC2S, v.ControlChatMessageC2S.CmdPayloadHex, err)
+	}
+
+	chatS2CFrame := verifyControlVector(t, "control_chat_message_s2c", kS2C, kMask, DirS2C, v.ControlChatMessageS2C)
+	if chatS2CFrame.CmdType != CmdChatMessage {
+		t.Fatalf("expected CmdChatMessage, got 0x%02x", chatS2CFrame.CmdType)
+	}
+	chatMsg, err := DecodeChatMessageS2C(chatS2CFrame.CmdPayload)
+	if err != nil || chatMsg.IsSystem() || chatMsg.HasSystemData() || chatMsg.Flags != 0 || chatMsg.RoomID != 1 ||
+		chatMsg.SenderUserID != 1001 || chatMsg.TimestampMs != 1795866515500 ||
+		chatMsg.Nickname != "AlphaWolf" || chatMsg.Text != "Привет, Alpha squad!" {
+		t.Fatalf("DecodeChatMessageS2C mismatch: msg=%+v err=%v", chatMsg, err)
+	}
+	reencodedChatS2C, err := EncodeChatMessageS2C(*chatMsg)
+	if err != nil || hex.EncodeToString(reencodedChatS2C) != v.ControlChatMessageS2C.CmdPayloadHex {
+		t.Fatalf("EncodeChatMessageS2C mismatch: got %x want %s err=%v", reencodedChatS2C, v.ControlChatMessageS2C.CmdPayloadHex, err)
+	}
+
+	chatSysFrame := verifyControlVector(t, "control_chat_system_event_s2c", kS2C, kMask, DirS2C, v.ControlChatSystemEventS2C)
+	if chatSysFrame.CmdType != CmdChatMessage {
+		t.Fatalf("expected CmdChatMessage, got 0x%02x", chatSysFrame.CmdType)
+	}
+	sysMsg, err := DecodeChatMessageS2C(chatSysFrame.CmdPayload)
+	if err != nil || !sysMsg.IsSystem() || sysMsg.HasSystemData() || sysMsg.Flags != ChatFlagSystem || sysMsg.RoomID != 1 ||
+		sysMsg.SenderUserID != 0 || sysMsg.TimestampMs != 1795866515600 ||
+		sysMsg.Nickname != "" || sysMsg.Text != "AlphaWolf joined Lobby" ||
+		sysMsg.SystemEvent.EventType != SystemEventNone {
+		t.Fatalf("DecodeChatMessageS2C system event mismatch: msg=%+v err=%v", sysMsg, err)
+	}
+	reencodedSysS2C, err := EncodeChatMessageS2C(*sysMsg)
+	if err != nil || hex.EncodeToString(reencodedSysS2C) != v.ControlChatSystemEventS2C.CmdPayloadHex {
+		t.Fatalf("EncodeChatMessageS2C system event mismatch: got %x want %s err=%v", reencodedSysS2C, v.ControlChatSystemEventS2C.CmdPayloadHex, err)
+	}
+
+	chatSysStructFrame := verifyControlVector(t, "control_chat_system_structured_s2c", kS2C, kMask, DirS2C, v.ControlChatSystemStructuredS2C)
+	if chatSysStructFrame.CmdType != CmdChatMessage {
+		t.Fatalf("expected CmdChatMessage, got 0x%02x", chatSysStructFrame.CmdType)
+	}
+	sysStructMsg, err := DecodeChatMessageS2C(chatSysStructFrame.CmdPayload)
+	if err != nil || !sysStructMsg.IsSystem() || !sysStructMsg.HasSystemData() ||
+		sysStructMsg.Flags != (ChatFlagSystem|ChatFlagHasSystemData) || sysStructMsg.RoomID != 2 ||
+		sysStructMsg.SenderUserID != 0 || sysStructMsg.TimestampMs != 1795866515700 ||
+		sysStructMsg.Nickname != "" || sysStructMsg.Text != "AlphaWolf joined Command from Lobby" ||
+		sysStructMsg.SystemEvent.EventType != SystemEventUserMovedRoom || !sysStructMsg.SystemEvent.Flag ||
+		sysStructMsg.SystemEvent.ActorNick != "Commander" || sysStructMsg.SystemEvent.TargetNick != "AlphaWolf" ||
+		sysStructMsg.SystemEvent.RoomName != "" || sysStructMsg.SystemEvent.FromRoomName != "Lobby" ||
+		sysStructMsg.SystemEvent.ToRoomName != "Command" {
+		t.Fatalf("DecodeChatMessageS2C structured system event mismatch: msg=%+v err=%v", sysStructMsg, err)
+	}
+	reencodedSysStructS2C, err := EncodeChatMessageS2C(*sysStructMsg)
+	if err != nil || hex.EncodeToString(reencodedSysStructS2C) != v.ControlChatSystemStructuredS2C.CmdPayloadHex {
+		t.Fatalf("EncodeChatMessageS2C structured system event mismatch: got %x want %s err=%v", reencodedSysStructS2C, v.ControlChatSystemStructuredS2C.CmdPayloadHex, err)
 	}
 
 	aeadC2S, _ := NewAEAD(kC2S)
